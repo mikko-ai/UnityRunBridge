@@ -47,6 +47,10 @@ uv pip install --python "$out/venv/bin/python" "$out"/*.whl
 archive="$(DIST_DIR="$out/upm" bash scripts/package-upm.sh | tail -1)"
 "$out/venv/bin/python" scripts/run-unity-smoke.py delivery \
   --unity /path/to/Unity.app --upm "$archive" --output "$out/runtime"
+"$out/venv/bin/python" scripts/run-unity-smoke.py state-routes \
+  --unity /path/to/Unity.app --upm "$archive" --output "$out/runtime"
 ```
 
 套件会检查 `init --yes` 不擅自写入包依赖、显式安装本地 UPM、重复初始化不覆盖配置、内置 Skill 可安装，以及 Editor 未启动、非 Play Mode 和 Gameplay 未授权时的诊断。Unity 必须实际从 tarball 加载 Bridge，并跑完 Scenario 监看正负例以及 Agent、Scenario、UTF、Midscene 四类运行记录。Agent 回归用的是合成场景已知按钮坐标，验证事件、落点及断言证据，不作为视觉模型验收。自动准备演示场景时由脚本启动 Editor；随后核对 `unityctl start` 不重复启动现有实例。全程不调用视觉模型。
+
+`state-routes --upm` 会复用相同的两个合成工程，但实际加载 tarball，再以 `doctor` 验证正在运行的 Bridge 与隔离安装的 CLI 版本一致。

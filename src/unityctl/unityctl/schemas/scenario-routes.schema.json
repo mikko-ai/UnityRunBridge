@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mk.example/schemas/unity-agent-bridge/scenario-routes.schema.json",
+  "title": "UnityRunBridge Scenario routes",
+  "description": "工程内的可选规则。所有 when 条件按 AND 计算，唯一匹配且事实均可核验才允许执行。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "name", "facts", "routes"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schemaVersion": { "const": 1 },
+    "name": { "$ref": "#/$defs/id" },
+    "maxAgeMs": { "type": "integer", "minimum": 100, "maximum": 10000, "default": 2000 },
+    "facts": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 16,
+      "propertyNames": { "$ref": "#/$defs/id" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "probe"],
+        "properties": {
+          "type": { "enum": ["boolean", "number", "enum"] },
+          "probe": { "type": "string", "maxLength": 192, "pattern": "^([a-zA-Z_][a-zA-Z0-9_]*\\.)+[a-zA-Z_][a-zA-Z0-9_]*$" },
+          "values": { "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true, "items": { "$ref": "#/$defs/id" } }
+        },
+        "if": { "properties": { "type": { "const": "enum" } } },
+        "then": { "required": ["values"] },
+        "else": { "not": { "required": ["values"] } }
+      }
+    },
+    "routes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "when", "scenario"],
+        "properties": {
+          "id": { "$ref": "#/$defs/id" },
+          "scenario": { "type": "string", "minLength": 1, "pattern": "\\.json$", "description": "相对于 Unity 工程根目录，不允许跳出工程。" },
+          "when": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["fact", "op", "value"],
+              "properties": {
+                "fact": { "$ref": "#/$defs/id" },
+                "op": { "enum": ["eq", "ne", "gt", "ge", "lt", "le"] },
+                "value": { "type": ["boolean", "number", "string"] }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": { "id": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$" } }
+}

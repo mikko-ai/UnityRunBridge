@@ -41,13 +41,16 @@
       "allOf": [{
         "if": { "required": ["expectedSize"] },
         "then": { "properties": { "action": { "enum": ["screenshot", "snapshot"] } } }
+      }, {
+        "if": { "properties": { "action": { "const": "indexed-click" } } },
+        "then": { "required": ["controlId", "scene", "instanceRoot"], "not": { "required": ["force"] } }
       }],
       "properties": {
         "action": {
           "type": "string",
           "enum": [
             "open-scene", "play", "stop", "pause", "resume",
-            "click", "input", "set-value", "invoke",
+            "click", "indexed-click", "input", "set-value", "invoke",
             "long-press", "drag",
             "screenshot", "snapshot",
             "profile-start", "profile-stop",
@@ -72,6 +75,9 @@
           "type": "string",
           "description": "open-scene 的目标场景路径；click/input/set-value 的可选场景消歧参数。"
         },
+        "controlId": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "indexed-click 的 Prefab 索引控件 ID。" },
+        "instanceRoot": { "type": "string", "minLength": 1, "description": "indexed-click 的唯一场景 Prefab 实例根。" },
+        "root": { "type": "string", "default": "Assets", "description": "indexed-click 的缓存范围。" },
         "path": {
           "type": "string",
           "description": "click/input/set-value 的目标节点 hierarchy path 或 instanceId。"

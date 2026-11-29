@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import stat
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -27,7 +28,7 @@ _EVENT_LIMIT = 2 * 1024 * 1024
 _FRAME_LIMIT = 25 * 1024 * 1024
 
 
-def _ordinary_file(path: Path, limit: int) -> bytes:
+def _ordinary_file(path: Path, limit: int, *, first_line: bool = False) -> bytes:
     # A watched project's contents are not authority to read other local files.
     if path.is_symlink():
         raise OSError("symlink")
@@ -36,7 +37,7 @@ def _ordinary_file(path: Path, limit: int) -> bytes:
         mode = os.fstat(stream.fileno()).st_mode
         if not stat.S_ISREG(mode):
             raise OSError("not a regular file")
-        result = stream.read(limit + 1)
+        result = stream.readline(limit + 1) if first_line else stream.read(limit + 1)
     if len(result) > limit:
         raise OSError("file too large")
     return result
@@ -50,13 +51,36 @@ def select_session(project: Path, session_id: str | None = None) -> Path | None:
     if state_dir.is_symlink() or sessions.is_symlink() or not sessions.is_dir():
         return None
     candidates = [sessions / session_id] if session_id else sorted(sessions.iterdir(), reverse=True)
+    best: Path | None = None
+    started_at = float("-inf")
     for candidate in candidates:
+        if best is not None and candidate.name[:17] != best.name[:17]:
+            break
         if candidate.name in {".", ".."} or not _SESSION.fullmatch(candidate.name):
             continue
         event_path = candidate / EVENT_FILE
         if not candidate.is_symlink() and candidate.is_dir() and not event_path.is_symlink() and event_path.is_file():
-            return candidate
-    return None
+            if session_id is not None:
+                return candidate
+            at = _started_at(event_path)
+            if best is None or at > started_at:
+                best, started_at = candidate, at
+    return best
+
+
+def _started_at(events: Path) -> float:
+    # IDs have only second precision; within one second prefer the actual start event.
+    try:
+        line = _ordinary_file(events, 65536, first_line=True)
+        if line.endswith(b"\n"):
+            row = json.loads(line)
+            if isinstance(row, dict) and row.get("type") == "run-started" and isinstance(row.get("at"), str):
+                stamp = datetime.fromisoformat(row["at"])
+                if stamp.tzinfo is not None:
+                    return stamp.timestamp()
+    except (OSError, OverflowError, ValueError):
+        pass
+    return float("-inf")
 
 
 def read_events(session: Path) -> list[dict]:

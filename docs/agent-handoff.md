@@ -2,6 +2,8 @@
 
 基线：`main` 的 `2a95ce0`（点击审计修复）。本文是接手入口，不替代各功能手册。代码和实际运行证据优先于旧调研、设计稿及没有更新的计划勾选框。修改范围、门禁或优先级时，更新本页并注明验收对应的提交。
 
+0.7.x 分支的条件路由实现、设计审查与验收见 [按游戏状态执行回归](superpowers/plans/2026-11-29-state-aware-regression-0.7.md)。正式版本的能力以其对应发布为准。
+
 ## 当前范围
 
 - 服务对象是需要开发和测试 Unity 项目的 Agent：从 `unityctl` 和内置 Skill 进入，经本地 HTTP Bridge 操作 Unity Editor。**只以 Unity 2022.3 为验收范围，实测版本为 2022.3.62f2。** 历史调研里的 Unity 2023 不代表支持承诺。
@@ -18,6 +20,7 @@
 | CLI 命令、Bridge 请求、状态等待 | [cli.py](../src/unityctl/unityctl/cli.py)、[client.py](../src/unityctl/unityctl/client.py)、[convergence.py](../src/unityctl/unityctl/convergence.py) |
 | Unity HTTP Host、路由和模块边界 | [BridgeServer.cs](../packages/com.mk.unity-agent-bridge/Editor/Host/BridgeServer.cs)、[BridgeModules.cs](../packages/com.mk.unity-agent-bridge/Editor/Features/BridgeModules.cs)、[Editor Adapters](../packages/com.mk.unity-agent-bridge/Editor/Adapters) |
 | Game View 截图、点击及审计 | [CaptureController.cs](../packages/com.mk.unity-agent-bridge/Editor/Features/Capture/CaptureController.cs)、[InteractionController.cs](../packages/com.mk.unity-agent-bridge/Editor/Features/Interaction/InteractionController.cs)。改点击返回路径时同时验证点击响应、回调和审计写入；不要用一个提前返回绕过审计。 |
+| 条件路由与工程级事实 | [scenario_routes.py](../src/unityctl/unityctl/scenario_routes.py)、[条件路由 Skill](../src/unityctl/unityctl/skill_assets/unityctl/references/scenario-routes.md) |
 | Scenario、UTF 和记录索引 | [scenario.py](../src/unityctl/unityctl/scenario.py)、[utf.py](../src/unityctl/unityctl/utf.py)、[run_records.py](../src/unityctl/unityctl/run_records.py) |
 | Agent 会话、事件流和监看界面 | [agent_run.py](../src/unityctl/unityctl/agent_run.py)、[run_events.py](../src/unityctl/unityctl/run_events.py)、[watch.py](../src/unityctl/unityctl/watch.py)、[watch_assets](../src/unityctl/unityctl/watch_assets) |
 | UI 索引与运行态绑定 | [ui_index.py](../src/unityctl/unityctl/ui_index.py)、[UiIndexScan.cs](../packages/com.mk.unity-agent-bridge/Editor/Features/UiIndexScan.cs)、[UiIndexRuntime.cs](../packages/com.mk.unity-agent-bridge/Editor/Features/UiIndexRuntime.cs) |
@@ -44,6 +47,9 @@ UNITY_MATRIX_RESULTS="$out/results" UNITY_MATRIX_LOGS="$out/logs" \
 
 # 本机 UTF + 横竖屏 Game View 截图与坐标点击 + Scenario 监看
 uv run --project src/unityctl --locked --no-dev python scripts/run-unity-smoke.py all
+
+# 两个合成工程，实测条件路由、错误注入、实时 Watch 和固定/条件对照
+uv run --project src/unityctl --locked --no-dev python scripts/run-unity-smoke.py state-routes
 
 # 已安装适配器依赖后，验证 Agent 实时监看和四类记录（不调用模型）
 uv run --project src/unityctl --locked --no-dev python scripts/run-unity-smoke.py records

@@ -13,8 +13,10 @@ import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
+from unityctl import ui_index
 from unityctl.client import BridgeClient, BridgeClientError, BridgeUnreachableError, require_bridge_route
 from unityctl.jobs import JobFailed, JobTimeout, poll_job_with_client
 from unityctl.run_events import click_marker, frame_name
@@ -22,7 +24,7 @@ from unityctl.summary import read_jsonl
 
 
 CONTROL_ACTIONS = {"open-scene", "play", "stop", "pause", "resume"}
-OPERATION_ACTIONS = {"click", "input", "set-value", "invoke", "long-press", "drag"}
+OPERATION_ACTIONS = {"click", "input", "set-value", "invoke", "long-press", "drag", "indexed-click"}
 OBSERVATION_ACTIONS = {"screenshot", "snapshot"}
 PROFILING_ACTIONS = {"profile-start", "profile-stop"}
 CONDITION_ACTIONS = {"wait-for", "assert"}
@@ -85,7 +87,7 @@ def validate_scenario(scenario: Any) -> list[str]:
             continue
 
         action = step.get("action")
-        if action not in ALL_ACTIONS:
+        if not isinstance(action, str) or action not in ALL_ACTIONS:
             errors.append(f"{prefix}: 不支持的 action '{action}'")
             continue
 
@@ -93,6 +95,20 @@ def validate_scenario(scenario: Any) -> list[str]:
             errors.append(f"{prefix}: open-scene 需要 scene 字段")
         elif action in {"click", "input", "set-value", "long-press", "drag"} and not step.get("path"):
             errors.append(f"{prefix}: {action} 需要 path 字段")
+        if action == "indexed-click":
+            args = {key: step.get(key) for key in ("controlId", "scene", "instanceRoot")}
+            if (not all(isinstance(value, str) and value.strip() and len(value) <= 1024 for value in args.values())
+                or not ui_index.CONTROL_ID.fullmatch(args["controlId"])
+                or not args["scene"].startswith("Assets/") or not args["scene"].endswith(".unity")
+                or "force" in step):
+                errors.append(f"{prefix}: indexed-click 需要有效的 controlId、scene、instanceRoot；禁止 force")
+            try:
+                root = step.get("root", "Assets")
+                if not isinstance(root, str):
+                    raise ValueError("root")
+                ui_index.validate_root(root)
+            except ValueError:
+                errors.append(f"{prefix}: indexed-click 的 root 必须是 Assets 或其子目录")
         if action == "input" and "text" not in step:
             errors.append(f"{prefix}: input 需要 text 字段")
         if action == "set-value" and "value" not in step:
@@ -147,7 +163,9 @@ def validate_scenario(scenario: Any) -> list[str]:
 
             if action == "assert":
                 step_id = step.get("id")
-                if step_id:
+                if step_id and not isinstance(step_id, str):
+                    errors.append(f"{prefix}: id 必须是字符串")
+                elif step_id:
                     if step_id in seen_assert_ids:
                         errors.append(f"{prefix}: 重复的断言 id '{step_id}'")
                     seen_assert_ids.add(step_id)
@@ -241,6 +259,10 @@ class ScenarioContext:
     screenshot_target_directory: str | None = None
     job_wait_fn: Callable[[str, float, bool], dict[str, Any]] | None = None
     event_sink: Callable[[str, dict[str, Any]], None] | None = None
+    project_path: Path | None = None
+    route_guard: Callable[[], dict[str, Any] | None] | None = None
+    strict_ui: bool = False
+    click_session_id: str | None = None
     profile_issue: str | None = field(default=None, init=False, repr=False)
 
 
@@ -274,12 +296,15 @@ def run_scenario(scenario: dict[str, Any], ctx: ScenarioContext) -> dict[str, An
         step_start_sequence_by_index[index] = step_start_sequence
 
         observed_frame = None
-        if ctx.event_sink is not None and action == "click" and ctx.capture_config.get("onScenarioStep", True):
+        click_actions = {"click", "indexed-click"}
+        if ctx.event_sink is not None and action in click_actions and ctx.capture_config.get("onScenarioStep", True):
             # Capture before dispatch: clicks can replace or hide the target immediately.
+            capture_start = ctx.now_fn()
             observed_frame = _capture_screenshot(ctx, reason="scenario")
+            screenshot_ms = round((ctx.now_fn() - capture_start) * 1000)
             frame = frame_name(ctx.session_path, observed_frame)
             if frame:
-                ctx.event_sink("step-frame", {**metadata, "status": "running", "frame": frame})
+                ctx.event_sink("step-frame", {**metadata, "status": "running", "frame": frame, "screenshotMs": screenshot_ms})
         start = ctx.now_fn()
         try:
             status, failure_type, evidence, extra = _execute_step(
@@ -321,7 +346,7 @@ def run_scenario(scenario: dict[str, Any], ctx: ScenarioContext) -> dict[str, An
         results.append(step_result)
 
         if status == "failed":
-            if action == "assert" and ctx.capture_config.get("onAssertFailure", True):
+            if (action == "assert" or (ctx.strict_ui and action in click_actions | {"wait-for"})) and ctx.capture_config.get("onAssertFailure", True):
                 screenshot = _capture_screenshot(ctx, reason="assert_failure")
                 if screenshot:
                     step_result["evidence"] = {**(evidence or {}), "screenshotPath": screenshot["path"]}
@@ -333,13 +358,25 @@ def run_scenario(scenario: dict[str, Any], ctx: ScenarioContext) -> dict[str, An
             event = {**metadata, "status": status, "durationMs": duration_ms}
             if failure_type:
                 event["failureType"] = failure_type
+            if ctx.strict_ui:
+                event["why"] = "执行已选中的 Scenario"
+                if action == "indexed-click":
+                    if safe_evidence.get("requestAttempted") is True:
+                        event["command"] = "POST ui-index/click"
+                    else:
+                        event["why"] = "前置校验未通过，未发送点击请求"
+                elif action in CONDITION_ACTIONS:
+                    event["command"] = "GET hierarchy/inspect"
+                    event["checks"] = safe_evidence.get("checks", [])
+                if safe_evidence.get("outcome") == "unverified":
+                    event["outcome"] = "unverified"
             for key in ("code", "clicked"):
                 if isinstance(safe_evidence.get(key), str):
                     event[key] = safe_evidence[key]
             frame = frame_name(ctx.session_path, safe_evidence)
             if frame:
                 event["frame"] = frame
-            if action == "click" and status == "passed" and observed_frame:
+            if action in click_actions and status == "passed" and observed_frame:
                 marker = click_marker(safe_evidence.get("screenPoint"), observed_frame.get("referenceScreen"))
                 click_frame = frame_name(ctx.session_path, observed_frame)
                 if marker and click_frame:
@@ -419,6 +456,30 @@ def _execute_step(
         response = ctx.client.interaction_click(
             path=step["path"], force=step.get("force", False), scene=step.get("scene")
         )
+        return _passthrough_result(response)
+
+    if action == "indexed-click":
+        if ctx.project_path is None:
+            return "failed", "execution_error", {"code": "indexed_project_required"}, {}
+        try:
+            if ctx.route_guard is None:
+                require_bridge_route(ctx.client, "ui-index", "POST", "ui-index/click")
+            binding = ui_index.runtime_binding(
+                ctx.project_path, step.get("root", "Assets"),
+                SimpleNamespace(scene=step["scene"], instance_root=step["instanceRoot"],
+                                control_id=step["controlId"], ui_index_action="click"),
+            )
+        except ui_index.UiIndexError as exc:
+            return "failed", "execution_error", {"code": exc.code, "message": str(exc)}, {}
+        if ctx.click_session_id is not None:
+            binding["requiredSessionId"] = ctx.click_session_id
+        if ctx.route_guard is not None and (rejection := ctx.route_guard()) is not None:
+            return "failed", "execution_error", rejection, {}
+        try:
+            response = ctx.client.post("ui-index/click", binding)
+        except BridgeClientError as exc:
+            response = {**exc.body, "ok": False, "code": exc.code, "message": str(exc)}
+        response = {**response, "ok": response.get("ok") is True, "requestAttempted": True}
         return _passthrough_result(response)
 
     if action == "input":
@@ -519,7 +580,8 @@ def _execute_step(
 
         if action == "assert":
             ok, evidence = evaluate_condition(ctx, source, condition, since_sequence)
-            return ("passed" if ok else "failed"), (None if ok else "assertion_failed"), evidence, extra
+            failure = "execution_error" if evidence.get("outcome") == "unverified" else "assertion_failed"
+            return ("passed" if ok else "failed"), (None if ok else failure), evidence, extra
 
         timeout = _step_timeout(step, defaults, ctx)
         deadline = ctx.now_fn() + timeout
@@ -528,6 +590,8 @@ def _execute_step(
             ok, evidence = evaluate_condition(ctx, source, condition, since_sequence)
             if ok:
                 return "passed", None, evidence, extra
+            if evidence.get("outcome") == "unverified":
+                return "failed", "execution_error", evidence, extra
             if ctx.now_fn() >= deadline:
                 return "failed", "timeout", evidence, extra
             ctx.sleep_fn(ctx.poll_interval)
@@ -685,6 +749,8 @@ def evaluate_condition(
     ctx: ScenarioContext, source: str, condition: dict[str, Any], since_sequence: int
 ) -> tuple[bool, dict[str, Any]]:
     if source == "ui":
+        if ctx.strict_ui:
+            return _strict_ui_condition(ctx.client, condition)
         return _evaluate_ui_condition(ctx.client, condition)
     if source == "log":
         return _evaluate_log_condition(ctx.session_path, condition, since_sequence)
@@ -693,6 +759,40 @@ def evaluate_condition(
     if source == "metric":
         return _evaluate_metric_condition(ctx, condition)
     raise ValueError(f"unknown assert/wait-for source: {source}")
+
+
+def _strict_ui_condition(client: BridgeClient, condition: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    unavailable = {"code": "observation_unverified", "outcome": "unverified",
+                   "message": "无法核实 UI 状态，不能按缺失或不可交互处理"}
+    try:
+        response = client.hierarchy_inspect(path=condition["path"], scene=condition["scene"])
+    except BridgeClientError as exc:
+        if exc.code != "node_not_found":
+            return False, unavailable
+        if condition.get("exists") is False:
+            # An unloaded scope is not evidence that a control is absent.
+            try:
+                scopes = client.hierarchy_roots()
+            except BridgeClientError:
+                return False, unavailable
+            scenes = scopes.get("scenes") if isinstance(scopes, dict) and scopes.get("ok") is True else None
+            if not isinstance(scenes, list) or sum(
+                isinstance(scene, dict) and scene.get("scene") == condition["scene"] and scene.get("isLoaded") is True
+                for scene in scenes
+            ) != 1:
+                return False, unavailable
+        return _check_ui_node_conditions(None, condition)
+    if not isinstance(response, dict) or response.get("ok") is not True:
+        return False, unavailable
+    node = response.get("node")
+    if (not isinstance(node, dict) or node.get("scene") != condition["scene"]
+            or node.get("path") != condition["path"]):
+        return False, unavailable
+    for key in ("activeInHierarchy", "interactable"):
+        actual = node.get("effectiveInteractable", node.get(key)) if key == "interactable" else node.get(key)
+        if key in condition and type(actual) is not bool:
+            return False, unavailable
+    return _check_ui_node_conditions(node, condition)
 
 
 def _evaluate_ui_condition(client: BridgeClient, condition: dict[str, Any]) -> tuple[bool, dict[str, Any]]:

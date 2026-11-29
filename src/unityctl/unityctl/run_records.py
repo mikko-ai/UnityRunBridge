@@ -145,6 +145,9 @@ def _read(directory: Path, kind: str, *, details: bool) -> dict[str, Any]:
             record["status"] = result.get("status") if result.get("status") in {"passed", "failed"} else "unknown"
             if details:
                 add("artifacts/scenario-result.json", "report")
+                routing = result.get("routing")
+                if isinstance(routing, dict):
+                    record["routing"] = routing
                 for step in result.get("steps", []):
                     if not isinstance(step, dict):
                         continue
@@ -158,6 +161,12 @@ def _read(directory: Path, kind: str, *, details: bool) -> dict[str, Any]:
                         frame = add("", "screenshot", raw, within=directory / "artifacts")
                     row = {key: step.get(key) for key in ("id", "action", "status", "failureType")}
                     row.update(screenshot=frame, code=evidence.get("code"))
+                    if isinstance(routing, dict):
+                        row["durationMs"] = step.get("durationMs")
+                        if evidence.get("outcome") == "unverified":
+                            row["outcome"] = "unverified"
+                        if step.get("action") == "assert" and isinstance(evidence.get("checks"), list):
+                            row["checks"] = evidence["checks"]
                     if step.get("status") == "failed":
                         row["expected"] = evidence.get("expected")
                         row["actual"] = evidence.get("actual")
@@ -182,7 +191,17 @@ def _read(directory: Path, kind: str, *, details: bool) -> dict[str, Any]:
             add("session.json", "session")
             add("summary.json", "summary")
             add("unity-console.jsonl", "log")
+            event_file = _under(directory, directory / "run-events.jsonl")
             add("run-events.jsonl", "events")
+            if event_file is not None and (record.get("routing") or {}).get("decision"):
+                try:
+                    for event in read_events(directory):
+                        if event.get("frame") and type(event.get("stepIndex")) is int:
+                            frame = event["frame"]
+                            if isinstance(frame, str) and Path(frame).name == frame and Path(frame).suffix == ".png":
+                                add(frame, "screenshot", within=directory / "artifacts")
+                except (ValueError, OSError):
+                    pass
     elif kind == "utf":
         if meta.get("jobId") != directory.name or meta.get("schemaVersion") != 1:
             raise RunRecordError("UTF 报告与任务 ID 不匹配")

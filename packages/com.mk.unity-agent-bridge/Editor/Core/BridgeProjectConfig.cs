@@ -60,7 +60,8 @@ namespace Mk.UnityAgentBridge.Editor
                 Gameplay = new GameplaySettings
                 {
                     Enabled = gameplayPayload.enabled,
-                    Whitelist = gameplayPayload.whitelist ?? Array.Empty<string>()
+                    Whitelist = gameplayPayload.whitelist ?? Array.Empty<string>(),
+                    RouteProbes = gameplayPayload.routeProbes ?? Array.Empty<string>()
                 }
             };
         }
@@ -120,12 +121,14 @@ namespace Mk.UnityAgentBridge.Editor
         {
             public bool enabled = false;
             public string[] whitelist = Array.Empty<string>();
+            public string[] routeProbes = Array.Empty<string>();
         }
 
         public sealed class GameplaySettings
         {
             public bool Enabled;
             public string[] Whitelist;
+            public string[] RouteProbes = Array.Empty<string>();
 
             public static GameplaySettings Default()
             {

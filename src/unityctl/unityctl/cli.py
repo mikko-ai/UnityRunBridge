@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from unityctl import __version__, agent_run, ui_index
+from unityctl import __version__, agent_run, scenario_routes, ui_index
 from unityctl.utf import UtfError, read_test_job, run_tests
 from unityctl.build import BuildError, run_build
 from unityctl.build_size import analyze_build_size
@@ -506,6 +506,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="核验任务必需的 Bridge 能力，可重复指定")
     doctor.add_argument("--require-route", action="append", nargs=2, default=[], metavar=("METHOD", "PATH"),
                         help="核验任务必需的 Bridge 路由，可重复指定；不会调用该路由")
+
+    doctor.add_argument("--scenario-routes", action="store_true",
+                        help="核验条件路由所需端点（不调用探针、不点击）")
 
     build = subparsers.add_parser(
         "build",
@@ -1030,6 +1033,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     scenario_run.add_argument("--observe", action="store_true", help="在 session 中记录实时步骤事件")
+
+    for command, help_text in (
+        ("validate-routes", "离线校验工程内的条件规则及所有分支"),
+        ("preview-routes", "只读取事实并预览分支，不创建会话或点击"),
+        ("run-routes", "唯一命中才执行，自动记录 Watch 事件"),
+    ):
+        route_cmd = scenario_subparsers.add_parser(command, help=help_text)
+        route_cmd.add_argument("file", metavar="RULES", help="Unity 工程内规则文件（相对于工程根目录）")
+        if command == "run-routes":
+            route_cmd.add_argument("--session", dest="session_name", metavar="NAME")
+            route_cmd.set_defaults(timeout_scale=1.0, observe=True)
 
     watch = subparsers.add_parser("watch", help="在本机浏览器实时查看 Scenario 进度")
     _add_project_option(watch)
@@ -2120,6 +2134,26 @@ def cmd_profile(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_scenario(args: argparse.Namespace) -> dict[str, Any]:
+    if args.scenario_command in {"validate-routes", "preview-routes", "run-routes"}:
+        project = find_unity_project_root(args.project_path or Path.cwd())
+        try:
+            plan = scenario_routes.load_route_plan(project, args.file)
+        except ScenarioValidationError as exc:
+            raise CliError("invalid_scenario_routes", str(exc), extra={"errors": exc.errors}) from exc
+        if args.scenario_command == "validate-routes":
+            return {"ok": True, "code": "ok", "ruleId": plan.name, "ruleSchemaVersion": 1,
+                    "branchIds": list(plan.scenarios)}
+        if args.scenario_command == "preview-routes":
+            info = discover(project)
+            client = BridgeClient(info.base_url, info.token)
+            scenario_routes.require_route_support(client, executing=False, clicking=False)
+            observed = scenario_routes.observe_facts(plan, client)
+            decision = scenario_routes.select_route(plan, observed, time.monotonic())
+            return {"ok": decision["status"] == "selected",
+                    "code": "ok" if decision["status"] == "selected" else "scenario_route_not_selected",
+                    "routing": {"decision": decision}}
+        return _cmd_scenario_run(args, plan)
+
     if args.scenario_command == "validate":
         scenario_data = load_scenario(args.file)
         errors = validate_scenario(scenario_data)
@@ -2146,16 +2180,23 @@ def cmd_scenario(args: argparse.Namespace) -> dict[str, Any]:
     raise CliError("not_found", f"unsupported scenario command: {args.scenario_command}")
 
 
-def _cmd_scenario_run(args: argparse.Namespace) -> dict[str, Any]:
+def _cmd_scenario_run(args: argparse.Namespace, plan: scenario_routes.RoutePlan | None = None) -> dict[str, Any]:
     effective = resolve_effective_config(project_path=args.project_path)
-    scenario_data = load_scenario(args.file)
-    errors = validate_scenario(scenario_data)
-    if errors:
-        raise CliError("invalid_scenario", "; ".join(errors), extra={"errors": errors})
+    if plan is None:
+        scenario_data = load_scenario(args.file)
+        errors = validate_scenario(scenario_data)
+        if errors:
+            raise CliError("invalid_scenario", "; ".join(errors), extra={"errors": errors})
+    else:
+        scenario_data = {"name": plan.name}
 
     info = discover(effective.project_path)
     client = BridgeClient(info.base_url, info.token)
+    if plan is not None:
+        has_click = any(step["action"] == "indexed-click" for branch in plan.scenarios.values() for step in branch["steps"])
+        scenario_routes.require_route_support(client, executing=True, clicking=has_click)
 
+    capture_config = _load_capture_config(effective.project_path)
     session_name = args.session_name or scenario_data.get("name") or "scenario"
     session = create_session(
         project_path=effective.project_path,
@@ -2167,7 +2208,22 @@ def _cmd_scenario_run(args: argparse.Namespace) -> dict[str, Any]:
         editor_pid=info.pid,
         unity_version=info.unity_version,
     )
-    client.start_session(session.session_id, str(session.session_path))
+    try:
+        if plan is None:
+            client.start_session(session.session_id, str(session.session_path))
+        else:
+            reply = client.post("session/start", {"sessionId": session.session_id, "sessionPath": str(session.session_path),
+                                                   "requireIdleSession": True})
+            if not isinstance(reply, dict) or reply.get("ok") is not True or reply.get("sessionId") != session.session_id:
+                raise BridgeClientError("无法验证条件路由会话已启动", code="scenario_session_unverified")
+    except BridgeClientError as exc:
+        mark_session_failed(session.session_path, exc.code)
+        if plan is not None and exc.code != "session_busy":
+            try:
+                client.post("session/end", {"requiredSessionId": session.session_id})
+            except BridgeClientError:
+                pass
+        raise
     update_session_status(session.session_path, "running", started_at=format_time(utc_now()))
 
     events = RunEvents(session.session_path) if getattr(args, "observe", False) else None
@@ -2175,7 +2231,7 @@ def _cmd_scenario_run(args: argparse.Namespace) -> dict[str, Any]:
         client=client,
         session_path=session.session_path,
         event_sink=events.emit if events else None,
-        capture_config=_load_capture_config(effective.project_path),
+        capture_config=capture_config,
         timeout_scale=args.timeout_scale,
         screenshot_target_directory=str(session.session_path / "artifacts"),
         job_wait_fn=lambda job_id, timeout_seconds, raise_on_failure: wait_for_job(
@@ -2187,31 +2243,76 @@ def _cmd_scenario_run(args: argparse.Namespace) -> dict[str, Any]:
         ),
     )
 
+    ctx.project_path = effective.project_path
+    ctx.strict_ui = plan is not None
+    ctx.click_session_id = session.session_id if plan is not None else None
+
+    def close_session() -> dict[str, Any]:
+        if plan is None:
+            return client.end_session()
+        return client.post("session/end", {"requiredSessionId": session.session_id})
+
+    def abort_session() -> None:
+        try:
+            close_session()
+        except BridgeClientError:
+            pass
+
     try:
         if events:
-            events.emit("run-started", {"name": session_name, "status": "running", "stepsTotal": len(scenario_data["steps"])})
-        result = run_scenario(scenario_data, ctx)
+            fields = {"name": session_name, "status": "running"}
+            if plan is None:
+                fields["stepsTotal"] = len(scenario_data["steps"])
+            else:
+                fields.update(kind="scenario-routes", ruleId=plan.name)
+            events.emit("run-started", fields)
+        if plan is None:
+            result = run_scenario(scenario_data, ctx)
+        else:
+            route_started = ctx.now_fn()
+            initial = scenario_routes.observe_facts(plan, client, ctx.now_fn)
+            decision = scenario_routes.select_route(plan, initial, ctx.now_fn())
+            branch = plan.scenarios.get(decision["branchId"])
+            if events:
+                events.emit("route-selected", {"routing": decision, "stepsTotal": len(branch["steps"]) if branch else 0})
+            if branch is None:
+                result = scenario_routes.rejected_result(plan.name, decision)
+            else:
+                recheck: dict[str, Any] = {}
+
+                def guard() -> dict[str, Any] | None:
+                    rejection = scenario_routes.guard_route(plan, initial, client, ctx.now_fn, recheck)
+                    if events:
+                        events.emit("route-rechecked", {"routing": recheck})
+                    return rejection
+
+                ctx.route_guard = guard
+                result = run_scenario(branch, ctx)
+                result["routing"] = {"decision": decision}
+                if recheck:
+                    result["routing"]["recheck"] = recheck
+            result["routing"]["durationMs"] = round((ctx.now_fn() - route_started) * 1000)
     except KeyboardInterrupt as exc:
         if events:
             events.emit("run-finished", {"status": "interrupted", "code": "scenario_interrupted"})
-        _abort_bridge_session(client)
+        abort_session()
         _finalize_failed_session(session.session_path, effective.project_path, "scenario_interrupted")
         raise CliError("scenario_interrupted", "Scenario 已由调用者中断") from exc
     except ScenarioValidationError as exc:
         if events:
             events.emit("run-finished", {"status": "failed", "code": "invalid_scenario"})
-        _abort_bridge_session(client)
+        abort_session()
         _finalize_failed_session(session.session_path, effective.project_path, "invalid_scenario")
         raise CliError("invalid_scenario", "; ".join(exc.errors)) from exc
     except Exception as exc:  # noqa: BLE001 - 任何未预期异常都要保证 session 收尾落盘，而不是留下悬空 session
         if events:
             events.emit("run-finished", {"status": "failed", "code": "scenario_execution_error"})
-        _abort_bridge_session(client)
+        abort_session()
         _finalize_failed_session(session.session_path, effective.project_path, "scenario_execution_error")
         raise CliError("scenario_execution_error", str(exc)) from exc
 
     try:
-        end_response = client.end_session()
+        end_response = close_session()
     except BridgeClientError as exc:
         end_response = {"ok": False, "code": exc.code, "message": str(exc)}
     end_error = None
@@ -2315,7 +2416,10 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
     bridge_reachable = False
     loaded_version = None
     capability_response = {}
-    requested = bool(args.require_capability or args.require_route)
+    require_routes = list(args.require_route)
+    if getattr(args, "scenario_routes", False):
+        require_routes = list(dict.fromkeys(map(tuple, require_routes + list(scenario_routes.ROUTE_REQUIREMENTS))))
+    requested = bool(args.require_capability or require_routes)
     if info is not None:
         alive = is_pid_alive(info.pid)
         add("editor_pid_alive", alive, f"pid={info.pid}")
@@ -2359,7 +2463,7 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
     project_versions, project_warnings = project_version_report(project_path, args.skills_target)
     versions.update(project_versions)
     warnings.extend(project_warnings)
-    requirements = check_requirements(capability_response, args.require_capability, args.require_route)
+    requirements = check_requirements(capability_response, args.require_capability, require_routes)
     recheck = ["unityctl", "doctor"]
     if project_path is not None:
         recheck.extend(["--project", str(project_path)])
@@ -2367,7 +2471,7 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
         recheck.extend(["--skills-target", args.skills_target])
     for capability in args.require_capability:
         recheck.extend(["--require-capability", capability])
-    for method, path in args.require_route:
+    for method, path in require_routes:
         recheck.extend(["--require-route", method, path])
     environment_ok = all(check["ok"] for check in checks)
     states = {check["state"] for check in requirements}

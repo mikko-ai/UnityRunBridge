@@ -41,6 +41,7 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
             ("POST", "interaction/click-at"),
             ("GET", "gameplay/commands"),
             ("POST", "gameplay/invoke"),
+            ("POST", "gameplay/route-facts"),
             ("POST", "recording/start"),
             ("POST", "recording/stop"),
             ("GET", "recording/status"),
@@ -113,7 +114,7 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
 
             IReadOnlyList<(string Method, string Path)> actual = RouteTable.ListRoutes();
 
-            Assert.AreEqual(FullInstallRoutes.Length, actual.Count, "完整安装路由数应为 38");
+            Assert.AreEqual(FullInstallRoutes.Length, actual.Count, "完整安装路由数应为 39");
             for (int i = 0; i < FullInstallRoutes.Length; i++)
             {
                 Assert.AreEqual(FullInstallRoutes[i].Method, actual[i].Method, $"route[{i}].method");
@@ -181,14 +182,14 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
         {
             List<(string Method, string Path)> expected = BuildNoUguiRoutes();
 
-            Assert.AreEqual(25, expected.Count, "NoUGUI 路由数应为 25");
+            Assert.AreEqual(26, expected.Count, "NoUGUI 路由数应为 26");
             Assert.AreEqual(("GET", "status"), expected[0]);
             Assert.AreEqual(("GET", "jobs/{id}"), expected[10]);
             Assert.AreEqual(("POST", "capture/screenshot"), expected[16]);
             Assert.AreEqual(("POST", "capture/hit-test"), expected[17]);
             Assert.AreEqual(("GET", "gameplay/commands"), expected[18]);
-            Assert.AreEqual(("POST", "health/scan-prefabs"), expected[23]);
-            Assert.AreEqual(("GET", "capabilities"), expected[24]);
+            Assert.AreEqual(("POST", "health/scan-prefabs"), expected[24]);
+            Assert.AreEqual(("GET", "capabilities"), expected[25]);
         }
 
         [Test]
@@ -202,7 +203,7 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
         }
 
         [Test]
-        public void NoUgui_RuntimeRegistersExactlyTwentyFiveRoutesInOrder()
+        public void NoUgui_RuntimeRegistersExactlyTwentySixRoutesInOrder()
         {
             if (HasUguiCapabilities())
             {
@@ -212,7 +213,7 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
             List<(string Method, string Path)> expected = BuildNoUguiRoutes();
             IReadOnlyList<(string Method, string Path)> actual = RouteTable.ListRoutes();
 
-            Assert.AreEqual(expected.Count, actual.Count, "NoUGUI 路由数应为 25");
+            Assert.AreEqual(expected.Count, actual.Count, "NoUGUI 路由数应为 26");
             for (int i = 0; i < expected.Count; i++)
             {
                 Assert.AreEqual(expected[i].Method, actual[i].Method, $"route[{i}].method");

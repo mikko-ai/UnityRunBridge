@@ -52,3 +52,7 @@ unityctl agent-run finish --session-id "$SID"
 该示例的 Gameplay 探针需按弹窗示例说明启用。只在独立测试项目开放探针。监看显示主动提供的操作理由、实际执行的命令、点击标记和依 CLI JSON 自动比较的预期/实际结果；不记录内部推理。若没有成功的结构化断言，结束状态为“未断言”，不是“已通过”。出错后不要自动重试点击；再次点击前重新截图。不要在理由、探针命名或参数里写入秘密。暂不监听 Agent 在记录命令之外的行为。
 
 历史 Agent 会话同样支持 `unityctl runs list --kind agent` 和 `unityctl runs show agent:ID`。
+
+## 条件路由的监看与回放
+
+`scenario run-routes` 自动记录 Watch 事件。除步骤外，还会显示规则、候选及其判定、已选分支、只读事实状态和点击前复核。拒绝分支时不会伪造点击记录；如果因证据不可用而停止，会提示“未核实”。查看旧运行可使用 `unityctl watch --session-id <id>` 或 `unityctl runs show scenario:<id>`。规则和复核记录不包含探针原值。

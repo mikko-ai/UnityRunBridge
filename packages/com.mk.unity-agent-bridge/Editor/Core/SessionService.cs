@@ -28,7 +28,7 @@ namespace Mk.UnityAgentBridge.Editor
         public static string CurrentSessionPath => currentSessionPath;
         public static string CurrentLogPath => logWriter == null ? string.Empty : logWriter.LogPath;
 
-        public static BridgeResponse StartSession(string sessionId, string sessionPath)
+        public static BridgeResponse StartSession(string sessionId, string sessionPath, bool requireIdleSession = false)
         {
             if (string.IsNullOrWhiteSpace(sessionId))
             {
@@ -40,6 +40,9 @@ namespace Mk.UnityAgentBridge.Editor
             {
                 return BridgeResponse.Failure("invalid_request", "sessionPath must be under <ProjectRoot>/.unity-agent/sessions");
             }
+
+            if (requireIdleSession && HasActiveSession)
+                return BridgeResponse.Failure("session_busy", "已有运行会话，不能覆盖");
 
             EndSession();
 
@@ -65,8 +68,10 @@ namespace Mk.UnityAgentBridge.Editor
             };
         }
 
-        public static BridgeResponse EndSession()
+        public static BridgeResponse EndSession(string requiredSessionId = null)
         {
+            if (requiredSessionId != null && (!HasActiveSession || currentSessionId != requiredSessionId))
+                return BridgeResponse.Failure("session_changed", "会话已结束或改变，不结束其他会话");
             if (logWriter == null)
             {
                 currentSessionId = string.Empty;

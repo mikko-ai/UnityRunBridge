@@ -13,6 +13,42 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Gameplay
         {
             Assert.IsNotNull(RouteTable.Resolve("GET", "gameplay/commands", out _));
             Assert.IsNotNull(RouteTable.Resolve("POST", "gameplay/invoke", out _));
+            Assert.IsNotNull(RouteTable.Resolve("POST", "gameplay/route-facts", out _));
+        }
+
+        private static int probeCalls;
+        public static bool TestProbe() { probeCalls++; return true; }
+        public static int TestThrows() => throw new InvalidOperationException("never copy raw probe errors");
+        public static bool TestMutatingWithArgument(bool arg) { probeCalls++; return arg; }
+        private const string NamePrefix = "Mk.UnityAgentBridge.Editor.Tests.Gameplay.GameplayControllerTests.";
+
+        [Test]
+        public void RouteFacts_ValidatesWholeBatchBeforeInvokingAndRejectsParameters()
+        {
+            string probe = NamePrefix + nameof(TestProbe);
+            string mutation = NamePrefix + nameof(TestMutatingWithArgument);
+            var input = BridgeRequestContext.ForTests(rawBody: "{\"probes\":[\"" + probe + "\",\"" + mutation + "\"]}").Body;
+            probeCalls = 0;
+            foreach (var approved in new[] { new[] { probe }, new[] { probe, mutation } })
+            {
+                var refusal = (BridgeResponse)GameplayController.ReadRouteFacts(input, approved);
+                Assert.AreEqual("route_probe_unapproved", refusal.code);
+                Assert.Zero(probeCalls);
+            }
+        }
+
+        [Test]
+        public void RouteFacts_ReturnsTypedObservationsAndRedactsFailure()
+        {
+            string probe = NamePrefix + nameof(TestProbe);
+            string broken = NamePrefix + nameof(TestThrows);
+            var input = BridgeRequestContext.ForTests(rawBody: "{\"probes\":[\"" + probe + "\",\"" + broken + "\"]}").Body;
+            probeCalls = 0;
+            var response = (JsonValue)GameplayController.ReadRouteFacts(input, new[] { probe, broken });
+            Assert.IsTrue(response["ok"].AsBoolean);
+            Assert.IsTrue(response["values"][probe].AsBoolean);
+            Assert.IsTrue(response["values"][broken].IsNull);
+            Assert.AreEqual(1, probeCalls);
         }
 
         [Test]

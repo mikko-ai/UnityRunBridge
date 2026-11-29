@@ -381,6 +381,12 @@ scenario 用 JSON 文件把「打开场景 → 操作 UI → 等待收敛 → �
 
 [UI 回归示例](examples/verification/ui/README.md) 使用两种固定分辨率，验证弹窗打开与关闭的焦点变化，并强制保留尺寸正确的 PNG。布局裁切、对比度和实际手柄导航仍需人工验收。
 
+### 按游戏状态运行 Scenario（0.7.x）
+
+同一游戏界面随时间、等级或玩家进度变化时，可让工程声明受控事实和短 Scenario。使用 `unityctl doctor --scenario-routes` 核验 Bridge，`unityctl scenario preview-routes <规则>` 只读预览，`unityctl scenario run-routes <规则>` 仅在唯一匹配时执行。点击前复核，遇到未知、歧义、遮挡不降级点击。Watch 和历史记录不需要模型。
+
+详见[工程规则、配置和示例](src/unityctl/unityctl/skill_assets/unityctl/references/scenario-routes.md)，也可按 [Agent 开发交接](docs/agent-handoff.md) 在合成工程复跑。
+
 ## 性能采样与 Build 诊断
 
 ```bash
@@ -592,7 +598,7 @@ DIST_DIR="$REPO_ROOT/.tmp/release" scripts/package-upm.sh
 
 ### 发布流程
 
-**按发布批次升版。** 以上一个正式 `vX.Y.Z` 标签为基线：整批只有修复用 Patch，有向后兼容的新功能用 Minor。同一候选阶段可以累计多个新命令或修复，只要候选版本已满足整批要求，就不重复升版。纯文档、测试或 CI 改动无需升版。提交和 PR 使用 `fix:` 或 `feat:`（可加 scope）；日常 CI 汇总未发布变更的最低升版要求并检查各组件的版本一致性。语义分类需要人工审阅。
+**按发布批次升版。** 以上一个正式 `vX.Y.Z` 标签为基线：整批只有修复或不新增公开能力、不改变已有契约的优化，用 Patch（如 0.7.0 → 0.7.1）；有向后兼容的新功能用 Minor。同一候选阶段可以累计多个新命令或修复，只要候选版本已满足整批要求，就不重复升版。纯文档、测试或 CI 改动无需升版。提交和 PR 使用 `fix:` 或 `feat:`（可加 scope）；日常 CI 汇总未发布变更的最低升版要求并检查各组件的版本一致性。语义分类需要人工审阅。
 
 ```bash
 # 例如，正式版 0.4.1 之后的兼容新功能批次使用 0.5.0；不打 tag

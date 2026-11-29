@@ -45,7 +45,7 @@ EOF
   rm -f "$target/Packages/packages-lock.json"
 }
 
-# 默认完整 fixture：显式安装 ugui，保证 interaction/recording Adapter 可编译（含新增 UI Index，38 routes / 10 capabilities）。
+# 默认完整 fixture：显式安装 ugui，保证 interaction/recording Adapter 可编译（含新增 UI Index，39 routes / 10 capabilities）。
 if [[ "$UNITY_PROJECT" == "$DEFAULT_FIXTURE" ]]; then
   echo "使用仓库内临时 Unity project（完整 UGUI fixture）：$UNITY_PROJECT"
   seed_project_settings "$UNITY_PROJECT"
@@ -65,7 +65,7 @@ JSON
   printf 'legacy\n' > "$UNITY_PROJECT/Assets/MkBridgeInputFixture.txt"
 fi
 
-# 真实 NoUGUI fixture：不安装 ugui/TMP/InputSystem，验证 25 routes / 7 capabilities。
+# 真实 NoUGUI fixture：不安装 ugui/TMP/InputSystem，验证 26 routes / 7 capabilities。
 if [[ "$UNITY_PROJECT" == "$NOUGUI_FIXTURE" ]]; then
   echo "使用仓库内临时 Unity project（NoUGUI fixture）：$UNITY_PROJECT"
   seed_project_settings "$UNITY_PROJECT"

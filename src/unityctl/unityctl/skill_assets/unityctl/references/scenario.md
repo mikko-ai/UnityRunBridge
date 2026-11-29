@@ -1,5 +1,7 @@
 # unityctl reference：Scenario 验证脚本
 
+需要按进度、时间或等级选择不同的短流程时，先读 [条件路由](scenario-routes.md)。原 `scenario run` 仍是线性的；可用非强制 `indexed-click`（先在 Edit Mode 绑定，见 [UI 索引](ui-index.md)）。
+
 适用场景：编写/校验/执行可复跑验证脚本（scenario validate/run/from-recording）。命令输出均为 JSON 信封（成功 `{"ok": true, ...}`，失败 stderr `{"ok": false, "code", "message"}`）。
 
 **依赖提示**：含 `click`/`input`/`set-value`/`from-recording` 的 scenario 需要项目已安装 UGUI（Bridge 声明 `interaction`/`recording`）；纯 `open-scene`/`play`/`stop`/`assert log`/`profile-*` 等步骤在 Core-only 项目也可跑。缺 capability 时对应步骤会以 `bridge_capability_missing` 失败。

@@ -33,7 +33,10 @@
 | `already_recording` | 已经在录制中，先 `unityctl record stop` 再重新 `start` |
 | `no_input_backend` | 项目未启用任何受支持的输入后端（Input Manager / Input System），检查 Player Settings |
 | `invalid_scenario` | scenario 文件字段/结构非法，见响应 `errors`（每条带步骤索引） |
-| `scenario_failed` | scenario 执行完成但有步骤失败（含超时/断言失败），见 `scenario.steps` 里 `status: "failed"` 的步骤 |
+| `scenario_failed` | Scenario 没有通过：查看失败步骤；若未派发任何分支，查看 `scenario.routing.decision`，不要只看失败步骤数 |
+| `invalid_scenario_routes` | 条件规则或分支文件不合格；先离线校验，不尝试点击 |
+| `scenario_route_not_selected` | 只读预览未选出可信的唯一分支；查看 `routing.decision`，不自动兜底 |
+| `session_busy` / `session_changed` | 条件路由不能抢占或结束其他 Bridge 会话；等待原流程正常收尾，不强制重复运行 |
 | `already_profiling` | 已经在采样中，先 `unityctl profile stop` 再重新 `start` |
 | `metric_not_available` | assert/wait-for 用了 `metric` source，但还没有 `profile-start`/`profile-stop` 产出的 `metrics.jsonl`，或该指标在本机/渲染管线下不可用 |
 | `editor_running` | `unityctl build` 检测到项目被另一个 Unity 实例占用（`Temp/UnityLockfile`），先关闭已打开的 Editor 窗口再重试，不会自动关闭 |

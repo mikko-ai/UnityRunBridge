@@ -908,11 +908,258 @@ def verify_run_index(work, unity, upm=None):
     print("Combined run index: Agent, Scenario, UTF and Midscene local evidence", flush=True)
 
 
+def run_state_routes(base, unity, kind, upm=None):
+    """Actual Game View + scoped UGUI fixture, no accounts, no model or adapter."""
+    from unityctl import __version__
+    from unityctl.client import BridgeClient
+    from unityctl.discovery import discover
+    from unityctl.convergence import poll_until
+
+    probe_prefix = "UnityRunBridge.Smoke.RouteFixture."
+    project = project_at(base, kind, {"com.mk.unity-agent-bridge": f"file:{upm or BRIDGE}",
+                                      "com.unity.ugui": "1.0.0"})
+    for folder in ("Assets/Editor", "Assets/Scenes", "Regression"):
+        (project / folder).mkdir()
+    for name in ("PrepareGameView.cs", "PrepareRouteFixture.cs"):
+        shutil.copyfile(FIXTURES / name, project / "Assets/Editor" / name)
+    shutil.copyfile(FIXTURES / "RouteFixture.cs", project / "Assets/RouteFixture.cs")
+    shutil.copyfile(ROOT / "examples/verification/ui/UiReviewDemo.cs", project / "Assets/UiReviewDemo.cs")
+    (project / "game-view-size.txt").write_text("640x360")
+    with socket.socket() as port:
+        port.bind(("127.0.0.1", 0))
+        write_json(project / ".unity-agent/config.json", {
+            "version": 1, "unityVersion": "2022.3.62f2", "bridge": {"preferredPort": port.getsockname()[1]},
+            "gameplay": {"enabled": True, "whitelist": [probe_prefix + "Setup"],
+                         "routeProbes": [probe_prefix + probe for probe in
+                                         ("WindowOpen", "Level", "Visit", "BrokenRead", "SlowRead")]},
+        })
+    write_json(project / ".unity-agent/config.local.json", {"unityExecutablePath": str(unity)})
+    editor = subprocess.Popen([str(unity), "-projectPath", str(project), "-logFile", str(project / "editor.log"),
+                               "-executeMethod", "PrepareRouteFixture.Setup"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    watcher = None
+    path = "Assets/Scenes/Routes.unity"
+    root = "RouteCanvas/Panel"
+
+    def ui(action, name, target, **checks):
+        step = {"action": action, "id": name, "ui": {"path": f"RouteCanvas/{target}", "scene": "Routes", **checks}}
+        if action == "wait-for":
+            step["timeoutSeconds"] = 4
+        return step
+
+    def branch(branch_id, *steps):
+        branch_file = f"Regression/{branch_id}.json"
+        write_json(project / branch_file, {"name": branch_id, "steps": steps})
+        return branch_file
+
+    def rule(name, routes, facts, age=5000):
+        filename = f"Regression/{name}.json"
+        write_json(project / filename, {"schemaVersion": 1, "name": name, "maxAgeMs": age,
+                                        "facts": facts, "routes": routes})
+        return filename
+
+    def fact(kind, method, **extra):
+        return {"type": kind, "probe": probe_prefix + method, **extra}
+
+    def when(key, op, value):
+        return {"fact": key, "op": op, "value": value}
+
+    def route(id_, file, *predicates):
+        return {"id": id_, "scenario": file, "when": list(predicates)}
+
+    def watch_state():
+        with urlopen(watch_url + "state", timeout=3) as response:
+            return json.load(response)
+
+    cases = []
+    samples = []
+    try:
+        wait_for_editor(project, editor, kind)
+        doctor = cli(project, "doctor", "--scenario-routes", save="doctor-routes.json")
+        if upm:
+            versions = doctor["versions"]
+            assert versions["cliVersion"] == versions["loadedBridgeVersion"] == __version__, versions
+            assert versions["declaredUpmReference"] == f"file:{upm}", versions
+        cli(project, "ui-index", "sync", "--root", "Assets/Menu")
+        target, = cli(project, "ui-index", "find", "--root", "Assets/Menu", "Entry")["controls"]
+        cli(project, "ui-index", "bind", target["id"], "--root", "Assets/Menu", "--scene", path,
+            "--instance-root", root)
+        indexed = {"action": "indexed-click", "id": "continue", "root": "Assets/Menu", "scene": path,
+                   "controlId": target["id"], "instanceRoot": root}
+        result = ui("assert", "confirmed-visible", "Result", activeInHierarchy=True)
+        shot = {"action": "screenshot", "id": "final", "expectedSize": {"width": 640, "height": 360}}
+        pre = ui("assert", "entry-enabled", "Panel/Entry", interactable=True)
+        event_entry = branch("eligible", pre, indexed, result, shot)
+        enter = [pre, indexed, result, shot]
+        first = branch("first", ui("assert", "welcome-visible", "First", activeInHierarchy=True), *enter)
+        repeat = branch("repeat", ui("assert", "return-visible", "Repeat", activeInHierarchy=True), *enter)
+        command = [sys.executable, "-m", "unityctl.cli", "--project", str(project)]
+        info = discover(project)
+        client = BridgeClient(info.base_url, info.token)
+        assert client.post("play")["ok"], "Do not create a competing session just to enter Play Mode"
+        playing = poll_until(project, lambda status: status.get("editorState") == "playing", 25,
+                             poll_interval=.1, initial_info=info)
+        client = BridgeClient(playing.info.base_url, playing.info.token)
+
+        def setup(state):
+            return client.gameplay_invoke(probe_prefix + "Setup", {"state": state})["result"]
+
+        def check_run(name, filename, state, *, selected=None, code=None, stop=None, callbacks=0, failure=None):
+            setup(state)
+            reply = cli(project, "scenario", "run-routes", filename, "--session", name, save=f"{name}.json",
+                        expected="scenario_failed" if code or stop or failure else "ok")
+            scenario = reply["scenario"]
+            decision = scenario["routing"]["decision"]
+            assert decision["branchId"] == selected, (name, reply)
+            assert decision["status"] == (code or "selected"), (name, decision)
+            assert setup("count") == callbacks, (name, callbacks, reply)
+            assert not decision["facts"] or all("value" not in observation
+                                               for observation in decision["facts"]), decision
+            assert scenario["status"] == ("failed" if code or stop or failure else "passed"), reply
+            if scenario["status"] == "failed":
+                assert reply["summary"]["status"] == "failed", reply
+            if code:
+                assert scenario["steps"] == [] and "recheck" not in scenario["routing"], scenario
+            if stop:
+                assert scenario["routing"]["recheck"]["code"] == stop, scenario
+            if failure:
+                step = next(step for step in scenario["steps"] if step["status"] == "failed")
+                assert (step["evidence"] or {}).get("code", step["failureType"]) == failure, step
+                assert Path(step["evidence"]["screenshotPath"]).is_file(), step
+            record = cli(project, "runs", "show", f"scenario:{reply['sessionId']}")["record"]
+            assert record["status"] == scenario["status"] and record["routing"] == scenario["routing"], record
+            cases.append({"name": name, "branch": selected, "decision": decision["status"], "recheck": stop,
+                          "expectedFailure": failure, "callbacks": callbacks,
+                          "sessionId": reply["sessionId"], "status": scenario["status"]})
+
+        if kind == "event":
+            facts = {"open": fact("boolean", "WindowOpen"), "level": fact("number", "Level")}
+            rules = [
+                route("eligible", event_entry, when("open", "eq", True), when("level", "ge", 10)),
+                route("locked", branch("locked", ui("assert", "lock-visible", "Locked", activeInHierarchy=True),
+                                       ui("assert", "entry-locked", "Panel/Entry", interactable=False)),
+                      when("open", "eq", True), when("level", "lt", 10)),
+                route("closed", branch("closed", ui("assert", "closed-visible", "Closed", activeInHierarchy=True),
+                                       ui("assert", "entry-closed", "Panel/Entry", interactable=False)),
+                      when("open", "eq", False)),
+            ]
+            filename = rule("limited-event", rules, facts)
+            cli(project, "scenario", "validate-routes", filename)
+            setup("open")
+            preview = cli(project, "scenario", "preview-routes", filename, save="preview.json")
+            assert preview["routing"]["decision"]["branchId"] == "eligible"
+            assert not client.get_session_status()["hasActiveSession"] and setup("count") == 0
+            check_run("event-at-threshold", filename, "open", selected="eligible", callbacks=1)
+            check_run("event-below-threshold", filename, "locked", selected="locked")
+            check_run("event-closed", filename, "closed", selected="closed")
+            check_run("event-wrongly-disabled", filename, "disabled", selected="eligible", failure="assertion_failed")
+            check_run("event-unrelated-overlay", filename, "covered", selected="eligible", failure="occluded")
+            check_run("conflicting-rules", rule("conflict", [rules[0], {**rules[0], "id": "also-eligible"}], facts),
+                      "open", code="ambiguous")
+            check_run("no-rule", rule("no-rule", rules[:1], facts), "locked", code="no_match")
+            check_run("probe-error", rule("broken-read", rules, {**facts, "level": fact("number", "BrokenRead")}),
+                      "open", code="unverified")
+            check_run("unapproved-fact", rule("unapproved", rules, {**facts, "level": fact("number", "Setup")}),
+                      "open", code="unverified")
+            expired = rule("expired", rules, {**facts, "level": fact("number", "SlowRead")}, age=100)
+            check_run("stale-fact", expired, "open", code="unverified")
+
+            gated = branch("gated", ui("wait-for", "await-clock", "Ready", activeInHierarchy=True), *enter)
+            gate_file = rule("clock-boundary", [{**rules[0], "scenario": gated}, *rules[1:]], facts)
+            watcher = subprocess.Popen([*command, "watch"], stdout=subprocess.PIPE, text=True)
+            watch_url = json.loads(watcher.stdout.readline())["url"]
+            setup("gate")
+            with (project / "clock-boundary-result.json").open("w") as output:
+                process = subprocess.Popen([*command, "scenario", "run-routes", gate_file, "--session", "clock-boundary"],
+                                           stdout=output, stderr=subprocess.STDOUT, text=True)
+                try:
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline and process.poll() is None:
+                        live = watch_state()
+                        if (live["status"] == "running" and any(row.get("id") == "await-clock" for row in live["events"])):
+                            break
+                        time.sleep(.04)
+                    else:
+                        raise AssertionError("Watch did not expose the live routing decision")
+                    live_decision, = [row for row in live["events"] if row["type"] == "route-selected"]
+                    assert live_decision["routing"]["branchId"] == "eligible"
+                    assert setup("advance-clock") == 0
+                    assert process.wait(timeout=15) == 1
+                finally:
+                    terminate(process)
+            boundary = json.loads((project / "clock-boundary-result.json").read_text())
+            code = boundary["scenario"]["routing"]["recheck"]["code"]
+            assert code == "facts_changed" and setup("count") == 0, boundary
+            replay = watch_state()
+            assert replay["status"] == "failed" and any(row["type"] == "route-rechecked" for row in replay["events"])
+            frame = next(row for row in reversed(replay["events"]) if row.get("frame"))
+            with urlopen(watch_url + f"frame/{replay['sessionId']}/{quote(frame['frame'])}", timeout=4) as response:
+                assert response.read(8) == b"\x89PNG\r\n\x1a\n"
+            write_json(project / "watch-evidence.json", {"live": live, "replay": replay})
+            cases.append({"name": "clock-boundary", "branch": "eligible", "decision": "selected",
+                          "recheck": code, "callbacks": 0, "status": "failed", "sessionId": replay["sessionId"]})
+            fixed_branch, seed = event_entry, "open"
+        else:
+            facts = {"visit": fact("enum", "Visit", values=["first", "repeat"])}
+            filename = rule("visit-popup", [route("first", first, when("visit", "eq", "first")),
+                                           route("repeat", repeat, when("visit", "eq", "repeat"))], facts)
+            check_run("popup-first", filename, "open", selected="first", callbacks=1)
+            check_run("popup-repeat", filename, "repeat", selected="repeat", callbacks=1)
+            check_run("popup-missing", filename, "missing-popup", selected="first", callbacks=1, failure="assertion_failed")
+            fixed_branch, seed = repeat, "repeat"
+
+        fixed = ("scenario", "run", project / fixed_branch, "--observe")
+        routed = ("scenario", "run-routes", filename)
+
+        def sample(mode, pair):
+            setup(seed)
+            times = []
+            reply = cli(project, *(fixed if mode == "fixed" else routed), "--session", f"perf-{pair:02}-{mode}",
+                        metrics=times)
+            assert setup("count") == 1 and reply["scenario"]["status"] == "passed", reply
+            run = Path(reply["sessionPath"])
+            rows = [json.loads(line) for line in (run / "run-events.jsonl").read_text().splitlines()]
+            files = list((run / "artifacts").glob("*.png"))
+            assert len(files) == 2, (mode, files, rows)
+            timings = {step["action"]: step["durationMs"] for step in reply["scenario"]["steps"]}
+            observed_ms = next(row["screenshotMs"] for row in rows if row["type"] == "step-frame")
+            routing = reply["scenario"].get("routing", {})
+            if routing:
+                assert routing["recheck"]["code"] == "rechecked", routing
+            samples.append({"pair": pair, "mode": mode, "wallMs": times[0]["millis"], "screenshots": len(files),
+                            "screenshotMs": observed_ms + timings["screenshot"], "stepDurationMs": timings,
+                            "decisionReadMs": (routing.get("decision") or {}).get("readMs"),
+                            "recheckReadMs": (routing.get("recheck") or {}).get("readMs"),
+                            "modelCalls": 0, "refused": 0, "correctCallbacks": 1, "sessionId": reply["sessionId"]})
+
+        for pair in range(21):  # first pair warms both paths, 20 retained, alternating order to reduce drift
+            for mode in (("fixed", "routed") if pair % 2 == 0 else ("routed", "fixed")):
+                sample(mode, pair)
+        assert len(samples) == 42 and client.get_status()["editorState"] == "playing"
+        summaries = {}
+        for mode in ("fixed", "routed"):
+            retained = [row for row in samples if row["mode"] == mode and row["pair"]]
+            wall = sorted(row["wallMs"] for row in retained)
+            summaries[mode] = {"n": len(wall), "p50Ms": round((wall[9] + wall[10]) / 2, 1),
+                               "p95Ms": round(wall[math.ceil(.95 * len(wall)) - 1], 1),
+                               "screenshots": sum(row["screenshots"] for row in retained), "modelCalls": 0,
+                               "refused": sum(row["refused"] for row in retained)}
+        overhead = round(summaries["routed"]["p50Ms"] - summaries["fixed"]["p50Ms"], 1)
+        write_json(project / "routing-benchmark.json", {"unity": info.unity_version, "layout": "640x360",
+                   "cases": cases, "samples": samples, "summary": summaries, "extraP50Ms": overhead,
+                   "p50WithinBudget": overhead <= 300, "negativeFalsePasses": 0})
+        print(f"{kind}: {len(cases)} functional cases, 20 pairs, extra p50 {overhead} ms ({project})", flush=True)
+    finally:
+        if watcher is not None:
+            terminate(watcher)
+        terminate(editor)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("utf", "visual", "watch", "records", "delivery", "model", "locate-baseline", "ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "all"))
+    parser.add_argument("suite", choices=("utf", "visual", "watch", "records", "delivery", "model", "locate-baseline", "ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "state-routes", "all"))
     parser.add_argument("--allow-model-requests", action="store_true", help="仅用于 model，确认允许发送演示画面")
-    parser.add_argument("--upm", type=Path, help="本地 UPM .tgz，供分发和索引实测使用")
+    parser.add_argument("--upm", type=Path, help="本地 UPM .tgz，供分发、索引和条件路由实测使用")
     parser.add_argument("--unity", type=Path, default=os.environ.get("UNITY_BIN"))
     parser.add_argument("--output", type=Path, default=ROOT / ".tmp" / "unity-smoke")
     args = parser.parse_args()
@@ -934,8 +1181,8 @@ def main():
         parser.error("delivery requires --upm pointing to a local .tgz")
     if args.suite == "indexed-legacy" and not args.upm:
         parser.error("indexed-legacy requires a local 0.4.x UPM tarball")
-    if args.suite in {"ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale"} and args.upm and (args.upm.suffix != ".tgz" or not args.upm.is_file()):
-        parser.error("ui-index requires --upm pointing to a local .tgz")
+    if args.suite in {"ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "state-routes"} and args.upm and (args.upm.suffix != ".tgz" or not args.upm.is_file()):
+        parser.error(f"{args.suite} requires --upm pointing to a local .tgz")
     unity = args.unity
     if unity and unity.suffix == ".app":
         unity /= "Contents/MacOS/Unity"
@@ -971,6 +1218,9 @@ def main():
         assert all(accepted), "too few successful samples; see both layout reports"
     if args.suite == "indexed-scale":
         run_index_scale(work, unity.resolve(), args.upm.resolve() if args.upm else None)
+    if args.suite == "state-routes":
+        for fixture in ("event", "popup"):
+            run_state_routes(work, unity.resolve(), fixture, args.upm.resolve() if args.upm else None)
     if args.suite == "records":
         verify_run_index(work, unity.resolve())
     if args.suite == "delivery":
