@@ -46,12 +46,12 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Routing
             JsonValue response = CapabilitiesController.BuildResponse();
             if (HasUguiCapabilities())
             {
-                Assert.AreEqual(38, response["routes"].Count, "完整安装应暴露 38 条路由");
+                Assert.AreEqual(39, response["routes"].Count, "完整安装应暴露 39 条路由");
                 Assert.AreEqual(10, response["capabilities"].Count, "完整安装应暴露 10 个 capability");
             }
             else
             {
-                Assert.AreEqual(25, response["routes"].Count, "NoUGUI 应暴露 25 条路由");
+                Assert.AreEqual(26, response["routes"].Count, "NoUGUI 应暴露 26 条路由");
                 Assert.AreEqual(7, response["capabilities"].Count, "NoUGUI 应暴露 7 个 capability");
             }
         }

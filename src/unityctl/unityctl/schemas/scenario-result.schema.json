@@ -14,6 +14,16 @@
       "enum": ["passed", "failed"],
       "description": "任何一步 failed 即整体 failed（continueOnFailure 的步骤也计入 stepsFailed）。"
     },
+    "routing": {
+      "type": "object",
+      "required": ["decision", "durationMs"],
+      "additionalProperties": false,
+      "properties": {
+        "decision": { "$ref": "#/$defs/routeEvidence" },
+        "recheck": { "$ref": "#/$defs/routeEvidence" },
+        "durationMs": { "type": "integer", "minimum": 0 }
+      }
+    },
     "stepsTotal": { "type": "integer", "minimum": 0 },
     "stepsPassed": { "type": "integer", "minimum": 0 },
     "stepsFailed": { "type": "integer", "minimum": 0 },
@@ -44,6 +54,35 @@
     }
   },
   "$defs": {
+    "routeEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "ruleId", "status", "branchId", "candidates", "facts", "readMs", "ageMs"],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "ruleId": { "type": "string" },
+        "status": { "enum": ["selected", "unverified", "ambiguous", "no_match"] },
+        "branchId": { "type": ["string", "null"] },
+        "code": { "enum": ["rechecked", "initial_facts_expired", "recheck_unverified", "recheck_ambiguous", "recheck_no_match", "facts_changed"] },
+        "candidates": { "type": "object", "additionalProperties": { "enum": ["true", "false", "unknown"] } },
+        "facts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "type", "source", "status"],
+            "properties": {
+              "id": { "type": "string" },
+              "type": { "enum": ["boolean", "number", "enum"] },
+              "source": { "const": "gameplay/route-facts" },
+              "status": { "enum": ["known", "missing", "read_failed", "invalid_value", "stale"] }
+            }
+          }
+        },
+        "readMs": { "type": "integer", "minimum": 0 },
+        "ageMs": { "type": "integer", "minimum": 0 }
+      }
+    },
     "stepResult": {
       "type": "object",
       "additionalProperties": false,

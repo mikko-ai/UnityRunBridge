@@ -188,6 +188,10 @@ namespace Mk.UnityAgentBridge.Editor
                 return Failure("invalid_argument", "需提供已保存场景路径；仅动态绑定可使用 DontDestroyOnLoad");
             if (!EditorApplication.isPlaying || !EditorApplication.isPlayingOrWillChangePlaymode)
                 return Failure("not_in_play_mode", "索引运行态定位与点击要求 Play Mode");
+            string requiredSessionId = body.GetString("requiredSessionId");
+            if (click && requiredSessionId != null &&
+                (!SessionService.HasActiveSession || requiredSessionId != SessionService.CurrentSessionId))
+                return Failure("session_changed", "会话已改变，未派发索引点击");
             if (persistent)
             {
                 if (!HierarchyScan.TryGetDontDestroyOnLoadScene(out Scene persistentScene))

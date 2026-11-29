@@ -111,7 +111,9 @@ def build_summary(
     session_failed_reason = session_payload.get("failedReason") if session_status == "failed" else None
 
     # 断言失败视为 blocking：与 Exception/Assert 日志同级，任何一条不通过整个 session 就是 failed。
-    scenario_failed = bool(scenario_result) and scenario_result.get("stepsFailed", 0) > 0
+    scenario_failed = bool(scenario_result) and (
+        scenario_result.get("status") == "failed" or scenario_result.get("stepsFailed", 0) > 0
+    )
 
     if session_status == "failed":
         status = "failed"

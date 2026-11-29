@@ -95,6 +95,13 @@
           "default": false,
           "description": "gameplay command bridge 总开关。默认 false（安全默认）——invoke 是任意代码执行入口，必须由项目显式开启；关闭时 GET /gameplay/commands 与 POST /gameplay/invoke 恒返回 gameplay_disabled。"
         },
+        "routeProbes": {
+          "type": "array",
+          "default": [],
+          "uniqueItems": true,
+          "items": { "type": "string", "maxLength": 192, "pattern": "^([a-zA-Z_][a-zA-Z0-9_]*\\.)+[a-zA-Z_][a-zA-Z0-9_]*$" },
+          "description": "单独批准的只读路由探针（公开静态、无参数、标量返回）。通常不需要放入 gameplay.whitelist；Bridge 无法证明函数没有副作用。"
+        },
         "whitelist": {
           "type": "array",
           "default": [],

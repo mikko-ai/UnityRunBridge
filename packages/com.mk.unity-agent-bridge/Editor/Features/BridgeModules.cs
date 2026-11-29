@@ -53,9 +53,11 @@ namespace Mk.UnityAgentBridge.Editor
                     return BridgeResponse.Failure("invalid_request", "invalid session start request");
                 }
 
-                return SessionService.StartSession(sessionRequest.sessionId, sessionRequest.sessionPath);
+                return SessionService.StartSession(sessionRequest.sessionId, sessionRequest.sessionPath,
+                    sessionRequest.requireIdleSession);
             });
-            routes.Map("POST", "session/end", _ => SessionService.EndSession());
+            routes.Map("POST", "session/end", ctx =>
+                SessionService.EndSession(ctx.Body?.GetString("requiredSessionId")));
             routes.Map("GET", "session/status", _ => SessionService.GetStatus());
         }
     }
@@ -155,6 +157,7 @@ namespace Mk.UnityAgentBridge.Editor
         {
             routes.Map("GET", "gameplay/commands", ctx => GameplayController.ListCommands((BridgeRequestContext)ctx));
             routes.Map("POST", "gameplay/invoke", ctx => GameplayController.Invoke((BridgeRequestContext)ctx));
+            routes.Map("POST", "gameplay/route-facts", ctx => GameplayController.ReadRouteFacts((BridgeRequestContext)ctx));
         }
     }
 
