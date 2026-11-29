@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Mk.UnityAgentBridge.Editor.Json;
 using Mk.UnityAgentBridge.Editor.Routing;
@@ -94,6 +95,61 @@ namespace Mk.UnityAgentBridge.Editor.Gameplay
             response["ok"] = true;
             response["result"] = result.ResultJson;
             response["durationMs"] = result.DurationMs;
+            return response;
+        }
+
+        // A project owner must approve each probe as read-only; reflection cannot prove purity.
+        internal static object ReadRouteFacts(BridgeRequestContext ctx)
+        {
+            BridgeProjectConfig.GameplaySettings settings = BridgeProjectConfig.Load().Gameplay;
+            if (!TryValidateGate(settings, out BridgeResponse gate))
+                return gate;
+
+            return ReadRouteFacts(ctx.Body, settings.RouteProbes);
+        }
+
+        internal static object ReadRouteFacts(JsonValue body, IReadOnlyList<string> approved)
+        {
+            if (body == null || !body.IsObject || body.Count != 1 || !body.TryGetArray("probes", out JsonValue probes) ||
+                probes.Count < 1 || probes.Count > 16)
+                return BridgeResponse.Failure("invalid_argument", "需要 1 到 16 个探针，不接受参数");
+
+            var commands = new List<(string Name, GameplayCommandRegistry.CommandInfo Command)>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < probes.Count; i++)
+            {
+                JsonValue entry = probes[i];
+                if (!entry.IsString || string.IsNullOrWhiteSpace(entry.AsString) ||
+                    entry.AsString.Length > 192 || !seen.Add(entry.AsString))
+                    return BridgeResponse.Failure("invalid_argument", "探针名称无效或重复");
+
+                if (!GameplayCommandRegistry.TryResolveWhitelistCommand(entry.AsString, approved,
+                        out var command, out _, out _) || !command.Invocable ||
+                    command.Parameters.Count != 0 || command.ReturnType == "void")
+                    return BridgeResponse.Failure("route_probe_unapproved", "探针未单独授权或不符合无参标量签名");
+
+                // Use the approved fully qualified name, not the registry display alias.
+                commands.Add((entry.AsString, command));
+            }
+
+            var values = JsonValue.NewObject();
+            foreach (var probe in commands)
+            {
+                // Never write raw facts or exception messages into the general gameplay audit.
+                try
+                {
+                    var result = GameplayInvoker.Invoke(probe.Command, Array.Empty<object>());
+                    values[probe.Name] = result.Ok ? result.ResultJson : JsonValue.Null;
+                }
+                catch (Exception)
+                {
+                    values[probe.Name] = JsonValue.Null;
+                }
+            }
+
+            var response = JsonValue.NewObject();
+            response["ok"] = true;
+            response["values"] = values;
             return response;
         }
 

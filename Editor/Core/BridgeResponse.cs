@@ -71,6 +71,7 @@ namespace Mk.UnityAgentBridge.Editor
     {
         public string sessionId;
         public string sessionPath;
+        public bool requireIdleSession;
     }
 
     [Serializable]
