@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Reflection;
 using Mk.UnityAgentBridge.Editor.Contracts;
 using Mk.UnityAgentBridge.Editor.Json;
 using Mk.UnityAgentBridge.Editor.Jobs;
@@ -18,15 +17,6 @@ namespace Mk.UnityAgentBridge.Editor.Capture
     /// </summary>
     internal static class CaptureController
     {
-        // Unity 2022.3's PlayModeView owns the rendered game surface. Do not use
-        // ScreenCapture from EditorApplication.update: it can capture the Editor panel.
-        private const BindingFlags PrivateStatic = BindingFlags.Static | BindingFlags.NonPublic;
-        private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
-        private static readonly Type PlayModeViewType = typeof(EditorWindow).Assembly.GetType("UnityEditor.PlayModeView");
-        private static readonly MethodInfo GetMainPlayModeView =
-            PlayModeViewType?.GetMethod("GetMainPlayModeView", PrivateStatic);
-        private static readonly FieldInfo TargetTexture = PlayModeViewType?.GetField("m_TargetTexture", PrivateInstance);
-
         internal static object CaptureScreenshot(BridgeRequestContext ctx)
         {
             JsonValue body = ctx.Body;
@@ -112,7 +102,7 @@ namespace Mk.UnityAgentBridge.Editor.Capture
                 Texture2D annotated = null;
                 try
                 {
-                    var gameSurface = FindGameSurface();
+                    var gameSurface = GameViewSurface.Find();
                     if (gameSurface == null)
                     {
                         handle.Fail("capture_unavailable", "Game View has no readable rendered surface. Make it visible in Play Mode.");
@@ -179,13 +169,6 @@ namespace Mk.UnityAgentBridge.Editor.Capture
                     }
                 }
             });
-        }
-
-        internal static RenderTexture FindGameSurface()
-        {
-            var view = GetMainPlayModeView?.Invoke(null, null) as EditorWindow;
-            var surface = view != null ? TargetTexture?.GetValue(view) as RenderTexture : null;
-            return surface != null && surface.IsCreated() ? surface : null;
         }
 
         internal static Texture2D ReadGameSurface(RenderTexture surface, bool flipY = false)

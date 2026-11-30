@@ -20,6 +20,17 @@ uv run --project src/unityctl --locked --no-dev python scripts/run-unity-smoke.p
 
 普通 GitHub CI 只在 GitHub 托管 Runner 上运行 Python、无模型 Midscene 适配器和 UPM 包校验，不启动 Unity。UTF、Game View、实时监看和统一运行记录的实机回归请在本机执行；分发包验收可使用下方的 `delivery`。Release 发布流程及其验收门禁不变。
 
+## 索引点击的 Game View 边界回归
+
+`indexed-viewport` 使用固定 1080×1920 的 Game View 和带子图片的按钮。它核对截图、射线和实际点击使用相同的画面尺寸，再验证真正越界、被遮挡、子节点有独立点击处理器三种情况均不触发回调；同时检查点击审计。
+
+```bash
+uv run --project src/unityctl --locked --no-dev python scripts/run-unity-smoke.py indexed-viewport \
+  --unity /path/to/Unity.app
+```
+
+对比 0.7.0 时，用该发布版 wheel 的 Python 环境执行 `indexed-viewport-baseline --upm /path/to/com.mk.unity-agent-bridge-0.7.0.tgz`。只有在本机 Editor 回调的 `Screen.height` 小于屏内目标的 Y 坐标时才应复现旧版误拒绝；未复现不算基线通过。查看 `dimensions.json`、`hit-test.json` 和点击审计。
+
 ## 单独验收 Midscene 真实模型
 
 仅在你确认模型配置及画面传输范围后运行；不在 `all` 或默认 CI 中调用模型。先在 `examples/midscene-game-view/` 运行 `npm ci --ignore-scripts`，再按 [UnityRunBridge 用户级模型配置](../examples/midscene-game-view/README.md#unityrunbridge-用户级模型配置) 配置并检查。验收脚本在打开 Unity 前检查本机配置（不发起模型请求）。

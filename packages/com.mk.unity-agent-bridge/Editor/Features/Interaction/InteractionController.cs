@@ -50,7 +50,7 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
             }
 
             services = BridgeServices.Current(services);
-            var surface = CaptureController.FindGameSurface();
+            var surface = GameViewSurface.Find();
             var referenceWidth = surface != null ? surface.width : 0;
             var referenceHeight = surface != null ? surface.height : 0;
             PointerSimulator.ClickResult result = PointerSimulator.SimulateClick(
@@ -115,7 +115,7 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
                 return gate;
             }
 
-            RenderTexture surface = CaptureController.FindGameSurface();
+            RenderTexture surface = GameViewSurface.Find();
             if (surface == null)
             {
                 return BridgeResponse.Failure("capture_unavailable", "Game View 没有可读的渲染画面");

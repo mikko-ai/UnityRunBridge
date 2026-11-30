@@ -29,6 +29,7 @@ namespace Mk.UnityAgentBridge.Editor.Contracts
         public bool Forced;
 
         public Vector2? ScreenPoint;
+        internal Vector2Int? GameViewReferenceSize;
 
         public static InteractionOperationResult Fail(string code, string message)
         {
