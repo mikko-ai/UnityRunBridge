@@ -577,6 +577,88 @@ def run_indexed_click(base, unity, upm=None, *, layout=(640, 360), benchmark=Fal
         terminate(editor)
 
 
+def run_indexed_viewport(base, unity, upm=None, baseline=False):
+    project = project_at(base, "indexed-viewport", {
+        "com.mk.unity-agent-bridge": f"file:{upm or BRIDGE}", "com.unity.ugui": "1.0.0",
+    })
+    for folder in ("Assets/Editor", "Assets/Scenes"):
+        (project / folder).mkdir()
+    for name in ("PrepareGameView.cs", "PrepareIndexedViewport.cs"):
+        shutil.copyfile(FIXTURES / name, project / "Assets/Editor" / name)
+    shutil.copyfile(FIXTURES / "IndexedViewportProbe.cs", project / "Assets/IndexedViewportProbe.cs")
+    shutil.copyfile(ROOT / "examples/verification/ui/UiReviewDemo.cs", project / "Assets/UiReviewDemo.cs")
+    (project / "game-view-size.txt").write_text("1080x1920")
+    probe_name = "IndexedViewportProbe.Control"
+    with socket.socket() as port:
+        port.bind(("127.0.0.1", 0))
+        write_json(project / ".unity-agent/config.json", {
+            "version": 1, "bridge": {"preferredPort": port.getsockname()[1]},
+            "gameplay": {"enabled": True, "whitelist": [probe_name]},
+        })
+    write_json(project / ".unity-agent/config.local.json", {"unityExecutablePath": str(unity)})
+    scene = "Assets/Scenes/Viewport.unity"
+    editor = subprocess.Popen([str(unity), "-projectPath", str(project), "-logFile", str(project / "editor.log"),
+                               "-executeMethod", "PrepareIndexedViewport.Setup"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for_editor(project, editor, "indexed viewport")
+        doctor = cli(project, "doctor", "--require-capability", "ui-index", save="doctor.json")
+        if upm:
+            versions = doctor["versions"]
+            assert versions["declaredUpmReference"] == f"file:{upm}"
+            assert versions["loadedBridgeVersion"] == versions["cliVersion"]
+        play = cli(project, "play", "--scene", scene, "--session", "indexed-viewport")
+
+        def attempt(name, code, label):
+            found, = cli(project, "hierarchy", "find", "--name", name, "--active-only")["nodes"]
+            proof = cli(project, "ui-index", "resolve", "--scene", scene, "--runtime-path", found["path"],
+                        f"--instance-id={found['instanceId']}")
+            return cli(project, "ui-index", "click", "--scene", scene, "--runtime-token", proof["runtimeToken"],
+                       expected=code, save=f"{label}.json")
+
+        def probe(action):
+            return cli(project, "gameplay", "invoke", probe_name, "--args",
+                       json.dumps({"action": action}))["result"]
+
+        try:
+            frame = cli(project, "snapshot", "--max-long-edge", "640", save="frame.json")
+            assert frame["referenceScreen"] == {"width": 1080, "height": 1920}, frame
+            inspected = cli(project, "hierarchy", "inspect", "Canvas/Target")["node"]
+            rect = inspected["screenRect"]
+            x, y = rect["x"] + rect["w"] / 2, rect["y"] + rect["h"] / 2
+            observed = cli(project, "hit-test", "--x", x * frame["width"] / 1080,
+                           "--y", (1 - y / 1920) * frame["height"],
+                           "--image-width", frame["width"], "--image-height", frame["height"],
+                           save="hit-test.json")
+            assert observed["ugui"]["hits"][0]["path"] == "Canvas/Target/Art", observed
+            editor_screen = probe("counts")
+            write_json(project / "dimensions.json", {"editorScreen": editor_screen, "buttonCenter": [x, y]})
+            expected_codes = ["ui_index_offscreen"] if baseline else [
+                "ok", "ui_index_offscreen", "occluded", "no_click_handler",
+            ]
+            result = attempt("Target", expected_codes[0], "target")
+            if baseline:
+                assert probe("counts").startswith("0:"), result
+            else:
+                assert result["clicked"] == "Canvas/Target" and result["raycastHit"] == "Canvas/Target/Art"
+                assert result["screenPoint"]["width"] == 1080 and result["screenPoint"]["height"] == 1920, result
+                assert result["forced"] is False and "pointerClick" in result["events"], result
+                attempt("Offscreen", expected_codes[1], "offscreen")
+                probe("cover")
+                attempt("Target", expected_codes[2], "occluded")
+                probe("wrong-handler")
+                attempt("Target", expected_codes[3], "wrong-handler")
+                assert probe("counts").startswith("1:"), "Only the initial target may receive pointerClick"
+        finally:
+            cli(project, "stop", "--latest")
+        audit_file = Path(play["sessionPath"]) / "artifacts" / "interaction-actions.jsonl"
+        audits = [json.loads(line) for line in audit_file.read_text().splitlines()]
+        assert [row["code"] for row in audits] == expected_codes, audits
+        print(f"Indexed viewport: {editor_screen}; {expected_codes} ({project})", flush=True)
+    finally:
+        terminate(editor)
+
+
 def benchmark_indexed(project, layout, probe, target_args, scope):
     """Measure the same target/callback with each strategy on the same Editor."""
     width, height = layout
@@ -1157,7 +1239,7 @@ def run_state_routes(base, unity, kind, upm=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("utf", "visual", "watch", "records", "delivery", "model", "locate-baseline", "ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "state-routes", "all"))
+    parser.add_argument("suite", choices=("utf", "visual", "watch", "records", "delivery", "model", "locate-baseline", "ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "indexed-viewport", "indexed-viewport-baseline", "state-routes", "all"))
     parser.add_argument("--allow-model-requests", action="store_true", help="仅用于 model，确认允许发送演示画面")
     parser.add_argument("--upm", type=Path, help="本地 UPM .tgz，供分发、索引和条件路由实测使用")
     parser.add_argument("--unity", type=Path, default=os.environ.get("UNITY_BIN"))
@@ -1181,7 +1263,7 @@ def main():
         parser.error("delivery requires --upm pointing to a local .tgz")
     if args.suite == "indexed-legacy" and not args.upm:
         parser.error("indexed-legacy requires a local 0.4.x UPM tarball")
-    if args.suite in {"ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "state-routes"} and args.upm and (args.upm.suffix != ".tgz" or not args.upm.is_file()):
+    if args.suite in {"ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "indexed-viewport", "indexed-viewport-baseline", "state-routes"} and args.upm and (args.upm.suffix != ".tgz" or not args.upm.is_file()):
         parser.error(f"{args.suite} requires --upm pointing to a local .tgz")
     unity = args.unity
     if unity and unity.suffix == ".app":
@@ -1216,6 +1298,9 @@ def main():
                                               args.upm.resolve() if args.upm else None,
                                               layout=(width, height), benchmark=True))
         assert all(accepted), "too few successful samples; see both layout reports"
+    if args.suite in {"indexed-viewport", "indexed-viewport-baseline"}:
+        run_indexed_viewport(work, unity.resolve(), args.upm.resolve() if args.upm else None,
+                             baseline=args.suite == "indexed-viewport-baseline")
     if args.suite == "indexed-scale":
         run_index_scale(work, unity.resolve(), args.upm.resolve() if args.upm else None)
     if args.suite == "state-routes":

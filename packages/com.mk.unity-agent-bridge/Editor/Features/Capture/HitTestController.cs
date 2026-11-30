@@ -54,9 +54,9 @@ namespace Mk.UnityAgentBridge.Editor.Capture
                 return BridgeResponse.Failure("not_in_play_mode", "hit-test 需要 Play Mode");
             }
 
-            RenderTexture surface = CaptureController.FindGameSurface();
-            int referenceWidth = surface != null ? surface.width : Screen.width;
-            int referenceHeight = surface != null ? surface.height : Screen.height;
+            Vector2Int reference = GameViewSurface.SampleViewport().Size;
+            int referenceWidth = reference.x;
+            int referenceHeight = reference.y;
             Vector2 screenPoint = ScreenshotAnnotationRenderer.ImageToUnityScreen(
                 (float)x,
                 (float)y,

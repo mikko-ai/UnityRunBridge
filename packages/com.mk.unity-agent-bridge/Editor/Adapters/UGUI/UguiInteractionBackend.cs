@@ -76,14 +76,12 @@ namespace Mk.UnityAgentBridge.Editor.Adapters.UGUI
             }
 
             Vector2 screenPoint = rect.center;
-            if (expected != null && !(rect.width > 0 && rect.height > 0 && Screen.width > 0 && Screen.height > 0
-                && screenPoint.x >= 0 && screenPoint.x < Screen.width
-                && screenPoint.y >= 0 && screenPoint.y < Screen.height))
+            var viewport = expected != null ? GameViewSurface.SampleViewport() : default;
+            if (expected != null && !(rect.width > 0 && rect.height > 0 && viewport.Contains(screenPoint)))
                 return InteractionOperationResult.Fail("ui_index_offscreen", "控件中心不在当前 Game View 屏幕内");
 
             string targetPath = expected != null ? NodePath.BuildPath(target.transform) : null;
             int sceneHandle = expected != null ? target.scene.handle : 0;
-            int width = Screen.width, height = Screen.height;
             PointerEventData pointerData = BuildPointerEventData(screenPoint);
 
             List<RaycastResult> raycastResults = new List<RaycastResult>();
@@ -153,7 +151,7 @@ namespace Mk.UnityAgentBridge.Editor.Adapters.UGUI
                 verify = () =>
                 {
                     if (target == null || eventSystem == null || EventSystem.current != eventSystem ||
-                        Screen.width != width || Screen.height != height || target.scene.handle != sceneHandle ||
+                        !viewport.Matches(GameViewSurface.SampleViewport()) || target.scene.handle != sceneHandle ||
                         NodePath.BuildPath(target.transform) != targetPath || !MatchesClickHandlers(target, expected) ||
                         !UguiGeometry.ComputeEffectiveInteractable(target))
                         return false;
@@ -176,12 +174,16 @@ namespace Mk.UnityAgentBridge.Editor.Adapters.UGUI
                 return rejected;
             }
             InteractionOperationResult dispatched = DispatchClick(dispatchRoot, target, hitObject, pointerData, force, verify);
-            if (expected != null && !dispatched.Events.Contains("pointerClick"))
+            if (expected != null)
             {
-                dispatched.Ok = false;
-                dispatched.ErrorCode = "click_not_dispatched";
-                dispatched.ErrorMessage = "目标在派发期间改变或未收到 pointerClick；先检查已派发事件，不要自动重试";
-                dispatched.Clicked = null;
+                dispatched.GameViewReferenceSize = viewport.Size;
+                if (!dispatched.Events.Contains("pointerClick"))
+                {
+                    dispatched.Ok = false;
+                    dispatched.ErrorCode = "click_not_dispatched";
+                    dispatched.ErrorMessage = "目标在派发期间改变或未收到 pointerClick；先检查已派发事件，不要自动重试";
+                    dispatched.Clicked = null;
+                }
             }
             return dispatched;
         }
