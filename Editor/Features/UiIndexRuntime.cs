@@ -289,8 +289,6 @@ namespace Mk.UnityAgentBridge.Editor
                 return response;
             }
 
-            int width = Screen.width;
-            int height = Screen.height;
             InteractionOperationResult dispatched = backend.ClickIndexed(target, handlers);
             if (!dispatched.Ok)
             {
@@ -314,8 +312,9 @@ namespace Mk.UnityAgentBridge.Editor
                 var screen = JsonValue.NewObject();
                 screen["x"] = point.x;
                 screen["y"] = point.y;
-                screen["width"] = width;
-                screen["height"] = height;
+                Vector2Int reference = dispatched.GameViewReferenceSize ?? GameViewSurface.SampleViewport().Size;
+                screen["width"] = reference.x;
+                screen["height"] = reference.y;
                 response["screenPoint"] = screen;
             }
             return response;

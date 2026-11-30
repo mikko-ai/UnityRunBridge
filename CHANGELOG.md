@@ -4,6 +4,10 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [SemVer](https://semver.org/)。
 
+## [0.7.1]
+
+- 修复 Unity 2022.3 的索引点击在固定 Game View 分辨率与 Editor 面板尺寸不同时误报越界的问题。截图、射线探测和索引点击以同一渲染画面为参考，仍校验目标身份、遮挡和可交互性。
+
 ## [0.7.0]
 
 - Unity 2022.3 新增可选的状态驱动 Scenario：`validate-routes` 离线校验、`preview-routes` 只读预览、`run-routes` 唯一命中时执行。
