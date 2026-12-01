@@ -31,6 +31,18 @@ uv run --project src/unityctl --locked --no-dev python scripts/run-unity-smoke.p
 
 对比 0.7.0 时，用该发布版 wheel 的 Python 环境执行 `indexed-viewport-baseline --upm /path/to/com.mk.unity-agent-bridge-0.7.0.tgz`。只有在本机 Editor 回调的 `Screen.height` 小于屏内目标的 Y 坐标时才应复现旧版误拒绝；未复现不算基线通过。查看 `dimensions.json`、`hit-test.json` 和点击审计。
 
+## Game View 连续手势验收
+
+使用前台桌面会话。以下命令只打开仓库自己的 `world-object` 和 `camera` 两个项目，依次验证真实玩家响应、正常释放、重复调度拒绝、取消、失焦、切换到第二个 Game View、执行中改变尺寸和退出 Play Mode。脚本提示等待前台时，切到指定测试项目的 **Game 标签**，不要点击游戏画面；不需要修改系统权限。焦点未就绪属于环境阻塞，不能视为验收通过。可在隔离 wheel 环境执行并通过 `--upm` 指定本地包：
+
+```bash
+uv run --project src/unityctl --locked --no-dev python scripts/run-unity-smoke.py \
+  pointer-input-probe --pointer-backend production --pointer-input-mode input-system \
+  --pointer-focus-timeout 180 --unity /path/to/Unity.app
+```
+
+再以 `--pointer-input-mode both` 验证启用两种 Unity 输入系统时的新输入适配器。若只想确认玩家能否读到虚拟鼠标输入，用 `--pointer-backend input-system`；该探针不证明正式路由和焦点保护通过。Legacy 的限制参见 [Game View 连续手势](unityctl-game-view-gesture.md)。
+
 ## 单独验收 Midscene 真实模型
 
 仅在你确认模型配置及画面传输范围后运行；不在 `all` 或默认 CI 中调用模型。先在 `examples/midscene-game-view/` 运行 `npm ci --ignore-scripts`，再按 [UnityRunBridge 用户级模型配置](../examples/midscene-game-view/README.md#unityrunbridge-用户级模型配置) 配置并检查。验收脚本在打开 Unity 前检查本机配置（不发起模型请求）。

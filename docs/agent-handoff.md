@@ -3,6 +3,7 @@
 基线：`main` 的 `2a95ce0`（点击审计修复）。本文是接手入口，不替代各功能手册。代码和实际运行证据优先于旧调研、设计稿及没有更新的计划勾选框。修改范围、门禁或优先级时，更新本页并注明验收对应的提交。
 
 0.7.x 分支的条件路由实现、设计审查与验收见 [按游戏状态执行回归](superpowers/plans/2026-11-29-state-aware-regression-0.7.md)。正式版本的能力以其对应发布为准。
+本轮通用观测和输入改进见 [Watch、提速与手势修复计划](superpowers/plans/2026-11-30-watch-and-gameplay-reliability.md)，待交付项和证据以计划末尾的进度记录为准。
 
 ## 当前范围
 
@@ -20,6 +21,7 @@
 | CLI 命令、Bridge 请求、状态等待 | [cli.py](../src/unityctl/unityctl/cli.py)、[client.py](../src/unityctl/unityctl/client.py)、[convergence.py](../src/unityctl/unityctl/convergence.py) |
 | Unity HTTP Host、路由和模块边界 | [BridgeServer.cs](../packages/com.mk.unity-agent-bridge/Editor/Host/BridgeServer.cs)、[BridgeModules.cs](../packages/com.mk.unity-agent-bridge/Editor/Features/BridgeModules.cs)、[Editor Adapters](../packages/com.mk.unity-agent-bridge/Editor/Adapters) |
 | Game View 截图、点击及审计 | [CaptureController.cs](../packages/com.mk.unity-agent-bridge/Editor/Features/Capture/CaptureController.cs)、[InteractionController.cs](../packages/com.mk.unity-agent-bridge/Editor/Features/Interaction/InteractionController.cs)。改点击返回路径时同时验证点击响应、回调和审计写入；不要用一个提前返回绕过审计。 |
+| 跨帧玩家手势 | [GameViewGestureRunner.cs](../packages/com.mk.unity-agent-bridge/Editor/Features/Interaction/GameViewGestureRunner.cs)、[Input System 设备](../packages/com.mk.unity-agent-bridge/Editor/Adapters/InputSystem/InputSystemGameViewPointer.cs)、[调用与边界](unityctl-game-view-gesture.md)。不把 UGUI 回调或不受支持的后端冒充真实玩家输入。 |
 | 条件路由与工程级事实 | [scenario_routes.py](../src/unityctl/unityctl/scenario_routes.py)、[条件路由 Skill](../src/unityctl/unityctl/skill_assets/unityctl/references/scenario-routes.md) |
 | Scenario、UTF 和记录索引 | [scenario.py](../src/unityctl/unityctl/scenario.py)、[utf.py](../src/unityctl/unityctl/utf.py)、[run_records.py](../src/unityctl/unityctl/run_records.py) |
 | Agent 会话、事件流和监看界面 | [agent_run.py](../src/unityctl/unityctl/agent_run.py)、[run_events.py](../src/unityctl/unityctl/run_events.py)、[watch.py](../src/unityctl/unityctl/watch.py)、[watch_assets](../src/unityctl/unityctl/watch_assets) |

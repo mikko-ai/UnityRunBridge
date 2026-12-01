@@ -15,6 +15,7 @@
    unityctl watch
    # 另一个终端执行，自动产生 Watch 事件：
    unityctl scenario run-routes Regression/event.routes.json --session event-regression
+   # 项目概览只用于发现本次会话；打开确认 ID 后的专属链接
    unityctl runs show scenario:<sessionId>
    ```
 

@@ -259,6 +259,7 @@ class ScenarioContext:
     screenshot_target_directory: str | None = None
     job_wait_fn: Callable[[str, float, bool], dict[str, Any]] | None = None
     event_sink: Callable[[str, dict[str, Any]], None] | None = None
+    observe_frames: str = "all"
     project_path: Path | None = None
     route_guard: Callable[[], dict[str, Any] | None] | None = None
     strict_ui: bool = False
@@ -297,7 +298,8 @@ def run_scenario(scenario: dict[str, Any], ctx: ScenarioContext) -> dict[str, An
 
         observed_frame = None
         click_actions = {"click", "indexed-click"}
-        if ctx.event_sink is not None and action in click_actions and ctx.capture_config.get("onScenarioStep", True):
+        if (ctx.event_sink is not None and ctx.observe_frames != "keyframes"
+                and action in click_actions and ctx.capture_config.get("onScenarioStep", True)):
             # Capture before dispatch: clicks can replace or hide the target immediately.
             capture_start = ctx.now_fn()
             observed_frame = _capture_screenshot(ctx, reason="scenario")

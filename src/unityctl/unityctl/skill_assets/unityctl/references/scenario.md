@@ -61,6 +61,7 @@ scenario 文件结构（`schemas/scenario.schema.json`）：
   unityctl summary --session-path <run 输出的 sessionPath>   # 事后重新读取
   ```
 - `assert` 失败时，若 `config.json` 的 `capture.screenshot.onAssertFailure`（默认 `true`）为真，会自动截图并把路径写进该步骤的 `evidence.screenshotPath`，作为失败证据。
+- 对稳定、确定性的流程，可用 `scenario run FILE --observe --observe-frames keyframes` 或 `scenario run-routes FILE --observe-frames keyframes` 保留 Watch 步骤，只跳过自动点击前截图。需要对画面做断言的步骤仍要显式截图；已有的失败截图配置继续生效。
 - 退出码：全部步骤通过为 `0`；任何步骤失败（含 `continueOnFailure: true` 的步骤）为 `1`，CI 友好。
 - `scenario from-recording` 只做机械转换（`recording-meta.json` 的 `activeScene` → 头部 `open-scene` + `play`；`actions.jsonl` 逐条转成 `click`/`input` 步骤，保留 `scene`/`path`，附纯注释字段 `recordedGap`，不自动插 `wait-for`），产出的草稿**不含任何断言**，尾部补一个 `stop`；回放的价值由你在关键节点手工补 `wait-for` 与 `assert`。缺少 `recording-meta.json` 时报错，不做假设。
 

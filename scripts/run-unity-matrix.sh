@@ -27,6 +27,8 @@ PR 集 (4):
 
 Full 集 (9):
   NoUGUI/UGUI/UGUI+TMP × Legacy/InputSystem/Both
+
+可设置 UNITY_MATRIX_BRIDGE_PORT 为夹具指定空闲的本机端口，不影响其他工程。
 EOF
 }
 
@@ -109,6 +111,22 @@ for name in "${FIXTURES[@]}"; do
   bash "$SCRIPT_DIR/create-unity-test-fixture.sh" --name "$name" --force
 
   PROJECT_PATH="$FIXTURE_ROOT/$name"
+  if [[ -n "${UNITY_MATRIX_BRIDGE_PORT:-}" ]]; then
+    /usr/bin/python3 - "$PROJECT_PATH" "$UNITY_MATRIX_BRIDGE_PORT" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+project, port = Path(sys.argv[1]), int(sys.argv[2])
+if not 1024 <= port <= 65526:
+    raise SystemExit("UNITY_MATRIX_BRIDGE_PORT 必须在 1024–65526")
+config = project / ".unity-agent" / "config.json"
+config.parent.mkdir(exist_ok=True)
+data = json.loads(config.read_text()) if config.exists() else {"version": 1}
+data.setdefault("bridge", {})["preferredPort"] = port
+config.write_text(json.dumps(data, indent=2) + "\n")
+PY
+  fi
   RESULTS_PATH="$RESULTS_ROOT/$name.xml"
   LOG_PATH="$LOGS_ROOT/$name.log"
 

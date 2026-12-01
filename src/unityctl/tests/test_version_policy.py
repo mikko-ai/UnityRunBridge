@@ -86,3 +86,17 @@ def test_batch_ignores_unreachable_release_and_counts_pr_title(version_repo):
     with pytest.raises(ValueError, match="Minor"):
         policy["validate_batch"](base, head, (0, 4, 1), ["feat: new command"])
     assert policy["validate_batch"](base, head, (0, 5, 0), ["feat: new command"]) == "v0.4.1"
+
+
+def test_one_time_patch_exception_does_not_allow_breaking_or_future_features(version_repo):
+    git, commit = version_repo
+    base = commit("chore: released", "0.7.1")
+    git("tag", "v0.7.1")
+    head = commit("feat: add replay", "0.7.2")
+    assert policy["validate_batch"](base, head, (0, 7, 2)) == "v0.7.1"
+    with pytest.raises(ValueError, match="Major"):
+        policy["validate_batch"](base, head, (0, 7, 2), ["feat!: change contract"])
+    git("tag", "v0.7.2")
+    new = commit("feat: unrelated follow-up", "0.7.3")
+    with pytest.raises(ValueError, match="Minor"):
+        policy["validate_batch"](head, new, (0, 7, 3))

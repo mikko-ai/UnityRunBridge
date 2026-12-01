@@ -88,6 +88,27 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
             return caps.Contains("interaction") && caps.Contains("recording");
         }
 
+        private static bool HasPlayerPointerAdapter() =>
+            UnityEditor.Compilation.CompilationPipeline.GetAssemblies()
+                .Any(assembly => assembly.name == "Mk.UnityAgentBridge.Editor.Adapters.InputSystem");
+
+        private static List<(string Method, string Path)> WithPlayerPointerRoutes(
+            IEnumerable<(string Method, string Path)> baseline)
+        {
+            var result = baseline.ToList();
+            if (HasPlayerPointerAdapter())
+            {
+                int beforeGameplay = result.FindIndex(route => route.Path == "gameplay/commands");
+                result.InsertRange(beforeGameplay, new[] { ("GET", "game-view-gesture/status"),
+                    ("POST", "game-view-gesture/start"), ("POST", "game-view-gesture/cancel") });
+            }
+            return result;
+        }
+
+        private static string[] WithPlayerPointerCapability(string[] baseline) =>
+            HasPlayerPointerAdapter() ? baseline.Append("game-view-gesture").OrderBy(item => item, System.StringComparer.Ordinal).ToArray()
+                : baseline;
+
         private static List<(string Method, string Path)> BuildNoUguiRoutes()
         {
             List<(string Method, string Path)> expected = new List<(string, string)>();
@@ -114,12 +135,7 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
 
             IReadOnlyList<(string Method, string Path)> actual = RouteTable.ListRoutes();
 
-            Assert.AreEqual(FullInstallRoutes.Length, actual.Count, "完整安装路由数应为 39");
-            for (int i = 0; i < FullInstallRoutes.Length; i++)
-            {
-                Assert.AreEqual(FullInstallRoutes[i].Method, actual[i].Method, $"route[{i}].method");
-                Assert.AreEqual(FullInstallRoutes[i].Path, actual[i].Path, $"route[{i}].path");
-            }
+            CollectionAssert.AreEqual(WithPlayerPointerRoutes(FullInstallRoutes), actual);
         }
 
         [Test]
@@ -132,11 +148,7 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
 
             IReadOnlyList<string> actual = CapabilityRegistry.All();
 
-            Assert.AreEqual(FullInstallCapabilities.Length, actual.Count, "完整安装 capability 数应为 10");
-            for (int i = 0; i < FullInstallCapabilities.Length; i++)
-            {
-                Assert.AreEqual(FullInstallCapabilities[i], actual[i], $"capability[{i}]");
-            }
+            CollectionAssert.AreEqual(WithPlayerPointerCapability(FullInstallCapabilities), actual);
         }
 
         [Test]
@@ -161,7 +173,7 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
                 capabilities.Add(item.AsString);
             }
 
-            CollectionAssert.AreEqual(FullInstallCapabilities, capabilities);
+            CollectionAssert.AreEqual(WithPlayerPointerCapability(FullInstallCapabilities), capabilities);
 
             List<(string Method, string Path)> routes = new List<(string, string)>();
             foreach (JsonValue item in response["routes"].Items)
@@ -169,12 +181,7 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
                 routes.Add((item["method"].AsString, item["path"].AsString));
             }
 
-            Assert.AreEqual(FullInstallRoutes.Length, routes.Count);
-            for (int i = 0; i < FullInstallRoutes.Length; i++)
-            {
-                Assert.AreEqual(FullInstallRoutes[i].Method, routes[i].Method, $"response.routes[{i}].method");
-                Assert.AreEqual(FullInstallRoutes[i].Path, routes[i].Path, $"response.routes[{i}].path");
-            }
+            CollectionAssert.AreEqual(WithPlayerPointerRoutes(FullInstallRoutes), routes);
         }
 
         [Test]
@@ -203,26 +210,19 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
         }
 
         [Test]
-        public void NoUgui_RuntimeRegistersExactlyTwentySixRoutesInOrder()
+        public void NoUgui_RuntimeRoutesRemainInOrderWithOptionalPlayerPointer()
         {
             if (HasUguiCapabilities())
             {
                 Assert.Ignore("NoUGUI 运行时契约仅在无 UGUI Adapter 时运行");
             }
 
-            List<(string Method, string Path)> expected = BuildNoUguiRoutes();
             IReadOnlyList<(string Method, string Path)> actual = RouteTable.ListRoutes();
-
-            Assert.AreEqual(expected.Count, actual.Count, "NoUGUI 路由数应为 26");
-            for (int i = 0; i < expected.Count; i++)
-            {
-                Assert.AreEqual(expected[i].Method, actual[i].Method, $"route[{i}].method");
-                Assert.AreEqual(expected[i].Path, actual[i].Path, $"route[{i}].path");
-            }
+            CollectionAssert.AreEqual(WithPlayerPointerRoutes(BuildNoUguiRoutes()), actual);
         }
 
         [Test]
-        public void NoUgui_RuntimeCapabilitiesAreExactlySevenInOrdinalOrder()
+        public void NoUgui_RuntimeCapabilitiesRemainInOrderWithOptionalPlayerPointer()
         {
             if (HasUguiCapabilities())
             {
@@ -231,12 +231,7 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
 
             IReadOnlyList<string> actual = CapabilityRegistry.All();
 
-            Assert.AreEqual(NoUguiCapabilities.Length, actual.Count, "NoUGUI capability 数应为 7");
-            for (int i = 0; i < NoUguiCapabilities.Length; i++)
-            {
-                Assert.AreEqual(NoUguiCapabilities[i], actual[i], $"capability[{i}]");
-            }
-
+            CollectionAssert.AreEqual(WithPlayerPointerCapability(NoUguiCapabilities), actual);
             CollectionAssert.DoesNotContain(actual.ToList(), "interaction");
             CollectionAssert.DoesNotContain(actual.ToList(), "recording");
         }

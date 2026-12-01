@@ -13,11 +13,14 @@
       <p class="eyebrow">UnityRunBridge / 本机只读</p>
       <h1>实时监看</h1>
       <p id="run-name" class="muted">尚无监看会话</p>
+      <p id="session-scope" class="muted">正在读取会话</p>
+      <a id="session-link" href="" hidden>打开此会话专属页</a>
     </div>
     <div class="statuses">
       <span class="pill" id="editor">Bridge 查询中</span>
       <span class="pill" id="run-status" role="status">等待任务</span>
       <span class="pill run-time" id="run-time" hidden></span>
+      <p class="muted" id="connection-note" role="status" hidden></p>
     </div>
   </header>
   <main class="workspace">
@@ -29,14 +32,32 @@
       <div class="stage">
         <p id="placeholder" class="muted">等待步骤截图</p>
         <div class="projection" id="projection" hidden>
-          <img id="frame" alt="本次 Unity Scenario 的 Game View 截图">
+          <img id="frame" alt="本次 Unity 运行的 Game View 截图">
           <svg id="marker" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true" hidden>
             <circle cx="0" cy="0" r="18" vector-effect="non-scaling-stroke" />
             <path d="M-32,0 H32 M0,-32 V32" vector-effect="non-scaling-stroke" />
           </svg>
+          <svg id="gesture-overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true" hidden>
+            <polyline id="gesture-halo" vector-effect="non-scaling-stroke" />
+            <polyline id="gesture-path" vector-effect="non-scaling-stroke" />
+            <circle id="gesture-end" r="12" vector-effect="non-scaling-stroke" />
+          </svg>
         </div>
       </div>
       <p id="frame-caption" class="caption muted">按步骤更新，不是视频直播。</p>
+      <div id="replay-controls" class="replay-controls" hidden>
+        <button id="replay-toggle" type="button">播放回放</button>
+        <label for="replay-seek">回放进度</label>
+        <input id="replay-seek" type="range" min="0" max="0" value="0" step="1">
+        <span id="replay-clock">00:00 / 00:00</span>
+        <label for="replay-speed">倍速</label>
+        <select id="replay-speed">
+          <option value="1">1×</option>
+          <option value="2" selected>2×</option>
+          <option value="4">4×</option>
+        </select>
+        <label><input id="replay-skip" type="checkbox" checked> 跳过长等待</label>
+      </div>
     </section>
     <section class="panel" aria-labelledby="timeline-title">
       <div class="panel-head"><h2 id="timeline-title">步骤记录</h2><span id="step-count" class="muted"></span></div>

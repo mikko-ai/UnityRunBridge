@@ -12,6 +12,7 @@ namespace UnityRunBridge.Smoke
         private static RouteFixture current;
         private bool windowOpen, repeat, suppress;
         private int level, callbacks;
+        private float unlockAt;
 
         private void Awake()
         {
@@ -36,6 +37,16 @@ namespace UnityRunBridge.Smoke
             return current.level;
         }
 
+        private void Update()
+        {
+            if (unlockAt > 0 && Time.realtimeSinceStartup >= unlockAt)
+            {
+                unlockAt = 0;
+                entry.interactable = true;
+                ready.SetActive(true);
+            }
+        }
+
         public static int Setup(string state)
         {
             var value = current;
@@ -49,6 +60,7 @@ namespace UnityRunBridge.Smoke
                 return value.callbacks;
 
             value.callbacks = 0;
+            value.unlockAt = 0;
             value.windowOpen = state != "closed";
             value.level = state == "locked" ? 9 : 10;
             value.repeat = state == "repeat";
@@ -61,6 +73,12 @@ namespace UnityRunBridge.Smoke
             value.cover.SetActive(state == "covered");
             value.ready.SetActive(state != "gate");
             value.resultPanel.SetActive(false);
+            if (state == "delayed-open")
+            {
+                value.ready.SetActive(false);
+                value.entry.interactable = false;
+                value.unlockAt = Time.realtimeSinceStartup + .5f;
+            }
             return value.callbacks;
         }
     }

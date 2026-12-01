@@ -4,6 +4,14 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [SemVer](https://semver.org/)。
 
+## [0.7.2]
+
+本次经确认作为一次性 Patch 例外；后续含兼容新功能的批次仍按 Minor 发布。
+
+- Watch 专属链接绑定单次运行，断线重连不串台；支持暂停、拖动进度、倍速和跳过等待的离线回放。
+- Unity 2022.3 新增前台 Game View 连续手势，通过 Input System 虚拟鼠标实际派发；截图一次性绑定场景和视口，过期即拒绝。取消、超时、失焦或退出时释放并保留证据；不支持 Legacy Input。
+- Agent 和 Scenario 增加分项计时、关键帧截图模式和结构化失败证据；改进层级部分结果、数组断言、输入脱敏与可选 Unity Console 采集。
+
 ## [0.7.1]
 
 - 修复 Unity 2022.3 的索引点击在固定 Game View 分辨率与 Editor 面板尺寸不同时误报越界的问题。截图、射线探测和索引点击以同一渲染画面为参考，仍校验目标身份、遮挡和可交互性。

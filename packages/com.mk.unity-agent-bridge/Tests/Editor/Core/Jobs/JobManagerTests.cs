@@ -1,7 +1,9 @@
+using System.Collections;
 using System.Collections.Generic;
 using Mk.UnityAgentBridge.Editor.Json;
 using Mk.UnityAgentBridge.Editor.Jobs;
 using NUnit.Framework;
+using UnityEngine.TestTools;
 
 namespace Mk.UnityAgentBridge.Editor.Tests.Jobs
 {
@@ -134,6 +136,108 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Jobs
             Assert.AreEqual(JobStatus.Running, record.Status);
 
             handle.Fail("test_cleanup", "cleanup");
+        }
+
+        [Test]
+        public void CheckTimeouts_PreservesOwnerCleanupResultBeforeGenericFailure()
+        {
+            JobHandle owned = null;
+            int cleanupCount = 0;
+            var result = new Dictionary<string, object> { ["released"] = true };
+            var start = JobManager.StartJob("owned-job", h => owned = h, -1, onInterrupt: reason =>
+            {
+                cleanupCount++;
+                owned.Fail(reason, "owner released input", result);
+            });
+
+            JobManager.CheckTimeouts();
+            JobManager.CheckTimeouts();
+
+            var record = JobManager.GetJob(start.JobId);
+            Assert.That(cleanupCount, Is.EqualTo(1));
+            Assert.That(record.Status, Is.EqualTo(JobStatus.Failed));
+            Assert.That(record.ErrorCode, Is.EqualTo("job_timeout"));
+            Assert.That(record.Result, Is.SameAs(result));
+        }
+
+        [Test]
+        public void PlayModeExit_PreservesOwnerCleanupResultBeforeGenericFailure()
+        {
+            JobHandle owned = null;
+            int cleanupCount = 0;
+            var result = new Dictionary<string, object> { ["released"] = true, ["inputDispatched"] = true };
+            var feature = JobManager.StartJob("owned-job", h => owned = h, 30, onInterrupt: reason =>
+            {
+                cleanupCount++;
+                if (reason != "play_mode_exited")
+                    return;
+                owned.Fail("gesture_play_mode_ended", "ended", result);
+            });
+            var ordinary = JobManager.StartJob("ordinary-job", _ => { });
+
+            JobManager.OnTempObjectCleanup("play_mode_exited");
+            JobManager.OnTempObjectCleanup("play_mode_exited");
+
+            var record = JobManager.GetJob(feature.JobId);
+            Assert.That(cleanupCount, Is.EqualTo(1));
+            Assert.That(record.Status, Is.EqualTo(JobStatus.Failed));
+            Assert.That(record.ErrorCode, Is.EqualTo("gesture_play_mode_ended"));
+            Assert.That(record.Result, Is.SameAs(result));
+            Assert.That(JobManager.BuildJobResponse(record)["job"]["result"]["released"].AsBoolean, Is.True);
+            Assert.That(JobManager.GetJob(ordinary.JobId).ErrorCode, Is.EqualTo("play_mode_exited"));
+        }
+
+        [Test]
+        public void PlayModeExit_FallsBackWhenOwnerDoesNotCompleteOrThrows()
+        {
+            var unfinished = JobManager.StartJob("unfinished", _ => { }, 30, onInterrupt: _ => { });
+            var broken = JobManager.StartJob("broken", _ => { }, 30,
+                onInterrupt: _ => throw new System.InvalidOperationException());
+            bool completedCleanup = false;
+            var completed = JobManager.StartJob("completed", h => h.Succeed(null), 30,
+                onInterrupt: _ => completedCleanup = true);
+
+            JobManager.OnTempObjectCleanup("other_reason");
+            Assert.That(JobManager.GetJob(unfinished.JobId).Status, Is.EqualTo(JobStatus.Running));
+            JobManager.OnTempObjectCleanup("play_mode_exited");
+
+            foreach (string id in new[] { unfinished.JobId, broken.JobId })
+            {
+                var record = JobManager.GetJob(id);
+                Assert.That(record.Status, Is.EqualTo(JobStatus.Failed));
+                Assert.That(record.ErrorCode, Is.EqualTo("play_mode_exited"));
+                Assert.That(record.Result, Is.Null);
+            }
+            Assert.That(JobManager.GetJob(completed.JobId).Status, Is.EqualTo(JobStatus.Succeeded));
+            Assert.That(completedCleanup, Is.False);
+        }
+
+        [UnityTest]
+        public IEnumerator ActualPlayModeExitKeepsStructuredCleanupEvidence()
+        {
+            yield return new EnterPlayMode();
+            string id = StartOwnedJobForPlayModeTransition();
+
+            yield return new ExitPlayMode();
+
+            var record = JobManager.GetJob(id);
+            Assert.That(record, Is.Not.Null);
+            var outcome = JobManager.BuildJobResponse(record)["job"];
+            Assert.That(outcome["status"].AsString, Is.EqualTo("failed"));
+            Assert.That(outcome["errorCode"].AsString, Is.EqualTo("owner_ended"));
+            Assert.That(outcome["result"]["cleanupComplete"].AsBoolean, Is.True);
+        }
+
+        private static string StartOwnedJobForPlayModeTransition()
+        {
+            // Allocate the closure after the test runner's EnterPlayMode domain reload.
+            var evidence = JsonValue.NewObject();
+            evidence["cleanupComplete"] = true;
+            JobHandle owned = null;
+            var start = JobManager.StartJob("test-exit", h => owned = h, 30,
+                onInterrupt: _ => owned.Fail("owner_ended", "owner cleanup completed", evidence));
+            Assert.That(start.Ok, Is.True);
+            return start.JobId;
         }
 
         [Test]

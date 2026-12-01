@@ -1225,3 +1225,29 @@ def test_run_scenario_observes_start_before_bridge_action_and_preserves_failure(
     ]
     assert events[1][1]["code"] == "occluded"
     assert "message" not in events[1][1]
+
+
+def test_keyframe_policy_keeps_live_click_and_failure_evidence_without_pre_click_capture(tmp_path):
+    client = FakeClient()
+    events = []
+    ctx = make_ctx(tmp_path, client, event_sink=lambda kind, row: events.append((kind, row)),
+                   observe_frames="keyframes")
+    result = run_scenario(_base_scenario([
+        {"action": "click", "path": "A", "id": "deterministic-click"},
+        {"action": "screenshot", "id": "checkpoint"},
+    ]), ctx)
+    assert result["status"] == "passed"
+    assert len([hit for hit in client.calls if hit[0] == "capture_screenshot"]) == 1
+    assert [(kind, row["action"]) for kind, row in events] == [
+        ("step-started", "click"), ("step-finished", "click"),
+        ("step-started", "screenshot"), ("step-finished", "screenshot"),
+    ]
+    assert not events[1][1].get("marker")
+    client.calls.clear()
+    result = run_scenario(_base_scenario([
+        {"action": "click", "path": "A"},
+        {"action": "assert", "gameplay": {"command": "Probe.Ready", "equals": "not-ready"}},
+    ]), ctx)
+    assert result["status"] == "failed"
+    assert result["steps"][-1]["evidence"]["screenshotPath"] == "/tmp/shot.png"
+    assert len([hit for hit in client.calls if hit[0] == "capture_screenshot"]) == 1

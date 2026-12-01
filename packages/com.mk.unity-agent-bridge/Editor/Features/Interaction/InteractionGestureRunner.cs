@@ -21,6 +21,7 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
         private const int MaxGestureSteps = 4096;
         private static ActiveGesture active;
         private static bool subscribed;
+        internal static bool IsActive => active != null;
 
         private sealed class ActiveGesture
         {
@@ -140,7 +141,7 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
                 return rejection;
             }
 
-            if (active != null)
+            if (active != null || GameViewGestureRunner.IsActive)
             {
                 return BridgeResponse.Failure("interaction_busy", "已有手势正在执行，同一时间仅允许一个手势");
             }

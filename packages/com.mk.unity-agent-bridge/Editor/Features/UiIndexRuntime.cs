@@ -188,6 +188,8 @@ namespace Mk.UnityAgentBridge.Editor
                 return Failure("invalid_argument", "需提供已保存场景路径；仅动态绑定可使用 DontDestroyOnLoad");
             if (!EditorApplication.isPlaying || !EditorApplication.isPlayingOrWillChangePlaymode)
                 return Failure("not_in_play_mode", "索引运行态定位与点击要求 Play Mode");
+            if (click && GameViewGestureRunner.IsActive)
+                return Failure("interaction_busy", "Game View 已有输入执行者；未派发索引点击");
             string requiredSessionId = body.GetString("requiredSessionId");
             if (click && requiredSessionId != null &&
                 (!SessionService.HasActiveSession || requiredSessionId != SessionService.CurrentSessionId))

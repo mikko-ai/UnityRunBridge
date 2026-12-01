@@ -1,13 +1,16 @@
 import argparse
 import json
 import math
+import os
+import re
 import sys
 import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from unityctl import __version__, agent_run, scenario_routes, ui_index
+from unityctl import __version__, agent_run, game_view_gesture, scenario_routes, ui_index
+from unityctl.agent_console import console_status
 from unityctl.utf import UtfError, read_test_job, run_tests
 from unityctl.build import BuildError, run_build
 from unityctl.build_size import analyze_build_size
@@ -78,7 +81,7 @@ from unityctl.skills import (
 from unityctl.run_events import RunEvents
 from unityctl.run_records import RunRecordError, list_runs, show_run
 from unityctl.plugins import init_midscene_config
-from unityctl.watch import create_watch_server
+from unityctl.watch import create_watch_server, read_events, watch_command
 from unityctl.summary import build_summary, classify_log, load_log_rules, read_jsonl, write_summary
 
 
@@ -771,7 +774,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_project_option(input_cmd)
     input_cmd.add_argument("path", help="节点 path 或 instanceId")
-    input_cmd.add_argument("--text", required=True, help="要写入的文本")
+    input_source = input_cmd.add_mutually_exclusive_group(required=True)
+    input_source.add_argument("--text", help="要写入的非敏感测试文本")
+    input_source.add_argument("--text-env", metavar="NAME", help="从本机环境变量读取测试值，不写进命令行参数")
     input_cmd.add_argument(
         "--submit",
         action="store_true",
@@ -1033,6 +1038,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     scenario_run.add_argument("--observe", action="store_true", help="在 session 中记录实时步骤事件")
+    scenario_run.add_argument("--observe-frames", choices=("all", "keyframes"), default="all",
+                              help="keyframes 不自动截点击前画面；保留显式截图和按配置采集的失败截图")
 
     for command, help_text in (
         ("validate-routes", "离线校验工程内的条件规则及所有分支"),
@@ -1043,11 +1050,26 @@ def build_parser() -> argparse.ArgumentParser:
         route_cmd.add_argument("file", metavar="RULES", help="Unity 工程内规则文件（相对于工程根目录）")
         if command == "run-routes":
             route_cmd.add_argument("--session", dest="session_name", metavar="NAME")
+            route_cmd.add_argument("--observe-frames", choices=("all", "keyframes"), default="all",
+                                   help="只保留显式截图和按配置采集的失败截图")
             route_cmd.set_defaults(timeout_scale=1.0, observe=True)
+
+    pointer = subparsers.add_parser("game-view-gesture", help="在前台 Game View 执行显式选择的玩家输入轨迹")
+    _add_project_option(pointer)
+    gesture = pointer.add_subparsers(dest="gesture_action", required=True)
+    pointer_run = gesture.add_parser("run", help="按下、跨帧移动／保持、释放")
+    pointer_run.add_argument("--backend", required=True, help="显式选择后端；例如 input-system")
+    pointer_run.add_argument("--trajectory", required=True, type=Path, help="包含参考尺寸和带时间坐标的 JSON 文件")
+    pointer_run.add_argument("--frame-token", help="直接运行时传入最新 snapshot 的 gestureFrameToken；agent-run 自动绑定")
+    pointer_run.add_argument("--no-wait", action="store_true", help="只返回任务 ID，用 status 查询、cancel 取消")
+    pointer_status = gesture.add_parser("status", help="查询能力、视口状态或指定任务")
+    pointer_status.add_argument("--job-id")
+    pointer_cancel = gesture.add_parser("cancel", help="取消指定任务并释放输入")
+    pointer_cancel.add_argument("--job-id", required=True)
 
     watch = subparsers.add_parser("watch", help="在本机浏览器实时查看 Scenario 进度")
     _add_project_option(watch)
-    watch.add_argument("--session-id", help="固定会话 ID；不指定则跟随最新可监看的 Scenario")
+    watch.add_argument("--session-id", help="固定 Agent 或 Scenario 会话；不指定则打开项目最近记录")
     watch.add_argument("--port", type=int, default=0, help="本机端口；默认随机分配")
 
     runs = subparsers.add_parser("runs", help="统一查询 Agent、Scenario、UTF 和 Midscene 运行记录")
@@ -1191,6 +1213,7 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
         "set-value": cmd_set_value,
         "long-press": cmd_long_press,
         "drag": cmd_drag,
+        "game-view-gesture": cmd_game_view_gesture,
         "gameplay": cmd_gameplay,
         "record": cmd_record,
         "profile": cmd_profile,
@@ -1560,8 +1583,9 @@ def cmd_stop(args: argparse.Namespace) -> dict[str, Any]:
                 _finalize_failed_session(session_path, effective.project_path, "editor_exited")
             raise CliError("editor_exited", str(exc)) from exc
 
-    end_response = client.end_session()
-    result["sessionEnd"] = end_response
+    if not getattr(args, "keep_console_session", False):
+        end_response = client.end_session()
+        result["sessionEnd"] = end_response
 
     if session_path is not None:
         update_session_status(session_path, "stopped", ended_at=format_time(utc_now()))
@@ -1647,6 +1671,14 @@ def cmd_start(args: argparse.Namespace) -> dict[str, Any]:
     return payload
 
 
+def _captured_console(session_path: Path) -> dict[str, Any]:
+    try:
+        events = read_events(session_path)
+    except (OSError, ValueError):
+        events = []
+    return console_status(session_path, events)
+
+
 def cmd_logs(args: argparse.Namespace) -> dict[str, Any]:
     project_path = _resolve_optional_project(args)
     session_path = resolve_session_path(args, project_path)
@@ -1681,6 +1713,7 @@ def cmd_logs(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "ok": True,
         "code": "ok",
+        "consoleCapture": _captured_console(session_path),
         "totalCount": len(numbered),
         "matchedCount": len(filtered),
         "logs": filtered[-args.limit :],
@@ -1697,7 +1730,7 @@ def cmd_errors(args: argparse.Namespace) -> dict[str, Any]:
         severity = classify_log(row, rules)
         if severity in {"problem", "blocking"}:
             problems.append({"line": line, **row, "severity": severity})
-    return {"ok": True, "code": "ok", "errors": problems}
+    return {"ok": True, "code": "ok", "errors": problems, "consoleCapture": _captured_console(session_path)}
 
 
 def cmd_summary(args: argparse.Namespace) -> dict[str, Any]:
@@ -1911,6 +1944,7 @@ def cmd_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         "coordinateSpace",
         "agentImageAccess",
         "referenceScreen",
+        "gestureFrameToken",
         "scale",
         "annotationMeta",
     ):
@@ -1961,11 +1995,26 @@ def cmd_click(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_input(args: argparse.Namespace) -> dict[str, Any]:
+    text = args.text
+    env = getattr(args, "text_env", None)
+    if env is not None:
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", env) is None or env not in os.environ:
+            raise CliError("input_environment_missing", "输入所需的本机环境变量不存在或名称无效")
+        text = os.environ[env]
     project_path = args.project_path or Path.cwd()
     info = discover(project_path)
     client = BridgeClient(info.base_url, info.token)
     _require_capability(client, "interaction")
-    return client.interaction_input(path=args.path, text=args.text, submit=args.submit, scene=args.scene)
+    try:
+        response = client.interaction_input(path=args.path, text=text, submit=args.submit, scene=args.scene)
+    except BridgeClientError:
+        if env is not None:
+            raise CliError("input_failed", "Bridge 未确认输入；详情已脱敏") from None
+        raise
+    if env is not None:
+        return {"ok": response.get("ok") is True,
+                "code": "ok" if response.get("ok") is True else "input_failed"}
+    return response
 
 
 def cmd_set_value(args: argparse.Namespace) -> dict[str, Any]:
@@ -2004,6 +2053,13 @@ def cmd_drag(args: argparse.Namespace) -> dict[str, Any]:
             scene=args.scene,
         ),
     )
+
+
+def cmd_game_view_gesture(args: argparse.Namespace) -> dict[str, Any]:
+    try:
+        return game_view_gesture.run(args, find_unity_project_root(args.project_path or Path.cwd()))
+    except (ValueError, OSError) as exc:
+        raise CliError("invalid_argument", str(exc)) from exc
 
 
 def _wait_gesture_job(args: argparse.Namespace, route_path: str, start_fn) -> dict[str, Any]:
@@ -2231,6 +2287,7 @@ def _cmd_scenario_run(args: argparse.Namespace, plan: scenario_routes.RoutePlan 
         client=client,
         session_path=session.session_path,
         event_sink=events.emit if events else None,
+        observe_frames=getattr(args, "observe_frames", "all"),
         capture_config=capture_config,
         timeout_scale=args.timeout_scale,
         screenshot_target_directory=str(session.session_path / "artifacts"),
@@ -2347,6 +2404,7 @@ def _cmd_scenario_run(args: argparse.Namespace, plan: scenario_routes.RoutePlan 
         "sessionEnd": end_response,
         "scenario": result,
         "summary": summary_payload,
+        **({"watchCommand": watch_command(effective.project_path, session.session_id)} if events else {}),
     }
 
 
@@ -2525,7 +2583,9 @@ def cmd_watch(args: argparse.Namespace) -> dict[str, Any]:
     except (OSError, ValueError) as exc:
         raise CliError("watch_unavailable", str(exc)) from exc
     with server:
-        print(json.dumps({"ok": True, "url": url}, ensure_ascii=False), flush=True)
+        endpoint = ({"scope": "session", "sessionId": args.session_id} if args.session_id is not None else
+                    {"scope": "project", "sessionUrlTemplate": url + "session/{sessionId}/"})
+        print(json.dumps({"ok": True, "url": url, **endpoint}, ensure_ascii=False), flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

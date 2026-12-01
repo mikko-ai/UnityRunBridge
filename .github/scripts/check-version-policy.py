@@ -13,6 +13,7 @@ MANIFEST = "packages/com.mk.unity-agent-bridge/package.json"
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 CHANGE = re.compile(r"^(?P<kind>[a-z]+)(?:\([^()\r\n]+\))?(?P<breaking>!)?:")
 BREAKING = re.compile(r"^BREAKING[ -]CHANGE:", re.MULTILINE)
+ONE_TIME_PATCH_BATCH = ("v0.7.1", (0, 7, 2))
 
 
 def parse_version(value):
@@ -72,7 +73,11 @@ def validate_batch(base, head, current, extra_messages=()):
     start = tag or base
     released = parse_version(tag[1:]) if tag else previous
     messages = git("log", "-z", "--format=%B", f"{start}..{head}").split("\0")
-    validate_bump(released, current, required_bump([*messages, *extra_messages]))
+    level = required_bump([*messages, *extra_messages])
+    if level == 2 and (tag, current) == ONE_TIME_PATCH_BATCH:
+        # Explicit release approval for this batch only; never applies to breaking changes.
+        level = 1
+    validate_bump(released, current, level)
     return tag
 
 

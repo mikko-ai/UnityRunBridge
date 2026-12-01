@@ -6,9 +6,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from unityctl.agent_console import CONSOLE, console_status
 from unityctl.config import SESSIONS_DIRNAME, TEST_RUNS_DIRNAME, VISUAL_RUNS_DIRNAME
 from unityctl.discovery import is_pid_alive
-from unityctl.run_events import EVENT_FILE
+from unityctl.run_events import EVENT_FILE, summarize_agent_timing
 from unityctl.watch import _run_status, read_events
 
 _SOURCES = {
@@ -117,13 +118,17 @@ def _read(directory: Path, kind: str, *, details: bool) -> dict[str, Any]:
         if details:
             add("session.json", "session")
             add(EVENT_FILE, "events")
+            add(CONSOLE, "log")
+            record["consoleCapture"] = console_status(directory, events)
+            record["timing"] = summarize_agent_timing(events)
             by_step = {}
             for event in events:
                 index = event.get("stepIndex")
                 if type(index) is not int or index < 0 or event.get("type") not in {"step-started", "step-finished"}:
                     continue
                 row = by_step.setdefault(index, {"stepIndex": index})
-                for key in ("id", "action", "status", "why", "command", "code", "clicked", "verification"):
+                for key in ("id", "action", "status", "why", "command", "code", "clicked", "verification",
+                            "durationMs", "timingClass", "assertionMs"):
                     if key in event:
                         row[key] = event[key]
                 frame = event.get("frame")
@@ -131,6 +136,8 @@ def _read(directory: Path, kind: str, *, details: bool) -> dict[str, Any]:
                     row["screenshot"] = add(frame, "screenshot", within=directory / "artifacts")
                     if row["screenshot"] and isinstance(event.get("marker"), dict):
                         row["marker"] = event["marker"]
+                    if row["screenshot"] and isinstance(event.get("gesture"), dict):
+                        row["gesture"] = event["gesture"]
             record["steps"] = [row for _, row in sorted(by_step.items())]
             if record["status"] == "interrupted" and record["steps"] and record["steps"][-1].get("status") == "running":
                 record["steps"][-1]["status"] = "interrupted"

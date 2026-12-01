@@ -124,6 +124,7 @@ namespace Mk.UnityAgentBridge.Editor.Hierarchy
             JsonValue response = JsonValue.NewObject();
             response["ok"] = true;
             response["matchedCount"] = matches.Count;
+            response["partial"] = budgetExhausted;
             response["nodes"] = nodes;
             response["truncated"] = truncated;
             response["nextCursor"] = truncated ? JsonValue.FromString((cursorOffset + take).ToString()) : JsonValue.Null;

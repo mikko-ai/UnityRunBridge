@@ -25,6 +25,19 @@ unityctl snapshot --max-long-edge 800                # 单次覆盖输出长边�
 - 只在 Play Mode 且非 batchmode 下可用；受 `config.json` 里 `capture.screenshot` 配置项管控：`enabled`（总开关）、`allowAgentRequest`（是否允许 `reason=agent` 的主动请求）、`maxPerSession`（配额）、`maxLongEdge`（默认输出长边像素上限）、`agentImageAccess`（`allow`/`deny`，约定多模态模型是否可读取截图内容，Bridge 不做强制）。
 - 输出的 `path` 字段是 PNG 的绝对路径；是否把这张图喂给自己（多模态读取）应遵循 `agentImageAccess` 的约定。
 
+## Game View 连续手势（玩家输入，不是 UGUI 回调）
+
+仅对明确获准的测试进程操作。用 `doctor --require-route POST game-view-gesture/start` 核验能力，再用 `game-view-gesture status` 核验前台主 Game View 和后端。首版仅 `input-system`，适用于实际读取 Input System 的项目，不支持 `Input.GetMouseButton` 的 Legacy 路径、光标锁定、后台运行或其他显示器。无后端就停，不改项目设置、不改用 UGUI 伪造成功。
+
+```bash
+unityctl snapshot
+unityctl game-view-gesture run --backend input-system --trajectory ./gesture.json --frame-token "$TOKEN"
+unityctl game-view-gesture status --job-id JOB
+unityctl game-view-gesture cancel --job-id JOB
+```
+
+轨迹 JSON：`{"referenceWidth":1280,"referenceHeight":720,"points":[{"atMs":0,"x":380,"y":260},{"atMs":500,"x":580,"y":260}]}`。使用本次实际的 `referenceScreen`；横纵坐标为原始 Game View 左上像素，非缩放图像像素。2–128 个点严格按时间递增，100–10000 ms。直接运行时 `$TOKEN` 是同一张最新 `snapshot` 的 `gestureFrameToken`；Agent 记录用 `agent-run step ... --frame FILE -- game-view-gesture run ...` 自动绑定，不另传凭据。场景或 Game View 变更、更新截图、凭据已消费时，重新截图并核对整条轨迹，不仅是更新凭据。不能用同一步的回执做断言；另用允许的只读状态或新画面验证。如果被拒绝或中断，先查任务和当前现场，不要盲目重放。
+
 ## 从截图像素点击（需 Play Mode + UGUI）
 
 先运行 `unityctl snapshot` 获取原始 PNG 的 `width` / `height` 和未缩放的 `referenceScreen.width` / `referenceScreen.height`。点击图像左上坐标系中的点；不要把 `referenceScreen` 尺寸当作截图尺寸。读取或传输给模型前核对 `agentImageAccess`，该字段不是上传授权。
