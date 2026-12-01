@@ -273,6 +273,11 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
 
         private static bool TryValidatePlayMode(out BridgeResponse rejection)
         {
+            if (GameViewGestureRunner.IsActive)
+            {
+                rejection = BridgeResponse.Failure("interaction_busy", "Game View 已有输入执行者");
+                return false;
+            }
             return ValidatePlayModeState(playModeStateProvider(), out rejection);
         }
 

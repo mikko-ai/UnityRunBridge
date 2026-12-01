@@ -145,6 +145,27 @@ namespace Mk.UnityAgentBridge.Editor
         }
     }
 
+    /// <summary>Player-input gesture is independent of the UGUI interaction capability.</summary>
+    [BridgeModule]
+    public sealed class GameViewGestureBridgeModule : IBridgeModule, IBridgeLifecycle
+    {
+        public string Capability => "game-view-gesture";
+        public int Order => 55;
+        public bool IsAvailable(IBridgeServiceResolver services) =>
+            services != null && services.GetAll<IGameViewPointerBackend>().Count > 0;
+
+        public void RegisterRoutes(IRouteRegistrar routes, IBridgeServiceResolver services)
+        {
+            routes.Map("GET", "game-view-gesture/status", _ => GameViewGestureRunner.Status(services));
+            routes.Map("POST", "game-view-gesture/start", ctx => GameViewGestureRunner.Start((BridgeRequestContext)ctx, services));
+            routes.Map("POST", "game-view-gesture/cancel", ctx => GameViewGestureRunner.Cancel((BridgeRequestContext)ctx));
+        }
+
+        public void Start() { }
+        public void Stop() => GameViewGestureRunner.Stop();
+        public void Dispose() => Stop();
+    }
+
     /// <summary>gameplay：GET /gameplay/commands、POST /gameplay/invoke。</summary>
     [BridgeModule]
     public sealed class GameplayBridgeModule : IBridgeModule

@@ -2,6 +2,7 @@ using Mk.UnityAgentBridge.Editor.Json;
 using Mk.UnityAgentBridge.Editor.Routing;
 using NUnit.Framework;
 using UnityEditor.PackageManager;
+using System.Linq;
 
 namespace Mk.UnityAgentBridge.Editor.Tests.Routing
 {
@@ -44,16 +45,22 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Routing
         public void BuildResponse_ListsRegisteredRoutes()
         {
             JsonValue response = CapabilitiesController.BuildResponse();
+            bool playerPointer = UnityEditor.Compilation.CompilationPipeline.GetAssemblies()
+                .Any(assembly => assembly.name == "Mk.UnityAgentBridge.Editor.Adapters.InputSystem");
+            int optionalRoutes = playerPointer ? 3 : 0;
+            int optionalCapabilities = playerPointer ? 1 : 0;
             if (HasUguiCapabilities())
             {
-                Assert.AreEqual(39, response["routes"].Count, "完整安装应暴露 39 条路由");
-                Assert.AreEqual(10, response["capabilities"].Count, "完整安装应暴露 10 个 capability");
+                Assert.AreEqual(39 + optionalRoutes, response["routes"].Count);
+                Assert.AreEqual(10 + optionalCapabilities, response["capabilities"].Count);
             }
             else
             {
-                Assert.AreEqual(26, response["routes"].Count, "NoUGUI 应暴露 26 条路由");
-                Assert.AreEqual(7, response["capabilities"].Count, "NoUGUI 应暴露 7 个 capability");
+                Assert.AreEqual(26 + optionalRoutes, response["routes"].Count);
+                Assert.AreEqual(7 + optionalCapabilities, response["capabilities"].Count);
             }
+            Assert.AreEqual(playerPointer,
+                response["capabilities"].Items.Any(value => value.AsString == "game-view-gesture"));
         }
 
         [Test]
