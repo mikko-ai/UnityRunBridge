@@ -22,6 +22,7 @@ namespace Mk.UnityAgentBridge.Editor.Jobs
         public string ErrorCode;
         public string ErrorMessage;
         public DateTime Deadline;
+        internal Action<string> OnInterrupt;
     }
 
     /// <summary>
@@ -50,7 +51,10 @@ namespace Mk.UnityAgentBridge.Editor.Jobs
             EditorApplication.update += CheckTimeouts;
         }
 
-        public static JobStartResult StartJob(string kind, Action<JobHandle> handler, double timeoutSeconds = DefaultTimeoutSeconds)
+        public static JobStartResult StartJob(string kind, Action<JobHandle> handler, double timeoutSeconds = DefaultTimeoutSeconds) =>
+            StartJob(kind, handler, timeoutSeconds, onInterrupt: null);
+
+        internal static JobStartResult StartJob(string kind, Action<JobHandle> handler, double timeoutSeconds, Action<string> onInterrupt)
         {
             int runningCount = 0;
             foreach (JobRecord existing in Jobs.Values)
@@ -73,7 +77,8 @@ namespace Mk.UnityAgentBridge.Editor.Jobs
                 Kind = kind,
                 Status = JobStatus.Running,
                 CreatedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
-                Deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds)
+                Deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds),
+                OnInterrupt = onInterrupt
             };
             Jobs[id] = record;
             PersistSummary();
@@ -174,6 +179,7 @@ namespace Mk.UnityAgentBridge.Editor.Jobs
 
         private static void OnJobCompleted(string jobId)
         {
+            Jobs[jobId].OnInterrupt = null;
             CompletionOrder.Remove(jobId);
             CompletionOrder.Add(jobId);
             PruneCompleted();
@@ -198,12 +204,12 @@ namespace Mk.UnityAgentBridge.Editor.Jobs
             }
 
             DateTime now = DateTime.UtcNow;
-            List<string> timedOut = null;
+            List<JobRecord> timedOut = null;
             foreach (JobRecord record in Jobs.Values)
             {
                 if (record.Status == JobStatus.Running && now >= record.Deadline)
                 {
-                    (timedOut ??= new List<string>()).Add(record.Id);
+                    (timedOut ??= new List<JobRecord>()).Add(record);
                 }
             }
 
@@ -212,35 +218,46 @@ namespace Mk.UnityAgentBridge.Editor.Jobs
                 return;
             }
 
-            foreach (string id in timedOut)
+            foreach (JobRecord record in timedOut)
             {
-                CompleteFailed(id, "job_timeout", $"job '{id}' timed out before completion");
+                Interrupt(record, "job_timeout", $"job '{record.Id}' timed out before completion");
             }
         }
 
-        private static void OnTempObjectCleanup(string reason)
+        internal static void OnTempObjectCleanup(string reason)
         {
             if (reason != "play_mode_exited")
             {
                 return;
             }
 
-            bool changed = false;
+            var running = new List<JobRecord>();
             foreach (JobRecord record in Jobs.Values)
             {
                 if (record.Status == JobStatus.Running)
                 {
-                    record.Status = JobStatus.Failed;
-                    record.ErrorCode = "play_mode_exited";
-                    record.ErrorMessage = "play mode exited before job completed";
-                    changed = true;
+                    running.Add(record);
                 }
             }
 
-            if (changed)
+            foreach (JobRecord record in running)
             {
-                PersistSummary();
+                Interrupt(record, reason, "play mode exited before job completed");
             }
+        }
+
+        private static void Interrupt(JobRecord record, string reason, string message)
+        {
+            if (record.Status != JobStatus.Running)
+                return;
+
+            // An owner can release its live resources and attach evidence before the generic failure.
+            var cleanup = record.OnInterrupt;
+            record.OnInterrupt = null;
+            try { cleanup?.Invoke(reason); }
+            catch (Exception ex) { UnityEngine.Debug.LogWarning($"Job cleanup failed ({reason}): {ex.GetType().Name}"); }
+
+            CompleteFailed(record.Id, reason, message);
         }
 
         public static JsonValue BuildJobResponse(JobRecord record)

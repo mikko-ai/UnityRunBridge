@@ -15,6 +15,7 @@ namespace Mk.UnityAgentBridge.Editor.Adapters.InputSystem
         {
             InputSystemPointerBackend backend = new InputSystemPointerBackend();
             services.Add<IPointerInputBackend>(backend, backend.Priority);
+            services.Add<IGameViewPointerBackend>(new InputSystemGameViewPointer(), backend.Priority);
         }
     }
 }

@@ -7,6 +7,7 @@ using Mk.UnityAgentBridge.Editor.Jobs;
 using Mk.UnityAgentBridge.Editor.Routing;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace Mk.UnityAgentBridge.Editor.Capture
 {
@@ -102,7 +103,7 @@ namespace Mk.UnityAgentBridge.Editor.Capture
                 Texture2D annotated = null;
                 try
                 {
-                    var gameSurface = GameViewSurface.Find();
+                    var gameSurface = GameViewSurface.Find(out var gameView);
                     if (gameSurface == null)
                     {
                         handle.Fail("capture_unavailable", "Game View has no readable rendered surface. Make it visible in Play Mode.");
@@ -143,6 +144,16 @@ namespace Mk.UnityAgentBridge.Editor.Capture
                     if (annotate)
                     {
                         AppendAnnotations(result, output, outputPath, captured.width, captured.height, services, out annotated);
+                    }
+
+                    if (GameViewSurface.TryCaptureTarget(gameView, gameSurface, out var gestureTarget))
+                    {
+                        result["gestureFrameToken"] = GameViewGestureReference.Current.Issue(
+                            gestureTarget, SessionService.CurrentSessionId, SceneManager.GetActiveScene().handle);
+                    }
+                    else
+                    {
+                        GameViewGestureReference.Current.Invalidate();
                     }
 
                     handle.Succeed(result);

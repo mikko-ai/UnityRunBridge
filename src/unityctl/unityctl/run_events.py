@@ -2,11 +2,41 @@
 
 import json
 import os
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 EVENT_FILE = "run-events.jsonl"
+
+
+def summarize_agent_timing(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Trust measured command durations, and report gaps without assigning them to a model."""
+    by_class: dict[str, float] = {}
+    gap_count = 0
+    gap_ms = 0.0
+    previous_finish = None
+    for row in events:
+        try:
+            stamp = datetime.fromisoformat(row.get("at", "")).timestamp()
+        except (TypeError, ValueError, OSError, OverflowError):
+            stamp = None
+        action = row.get("type")
+        if action == "step-started" and previous_finish is not None and stamp is not None:
+            if stamp >= previous_finish:
+                gap_ms += (stamp - previous_finish) * 1000
+                gap_count += 1
+            previous_finish = None
+        if action == "step-finished":
+            previous_finish = stamp
+            duration, kind = row.get("durationMs"), row.get("timingClass")
+            if type(duration) in (float, int) and 0 <= duration < math.inf and isinstance(kind, str):
+                by_class[kind] = by_class.get(kind, 0) + duration
+            assertion = row.get("assertionMs")
+            if type(assertion) in (float, int) and 0 <= assertion < math.inf:
+                by_class["assertion"] = by_class.get("assertion", 0) + assertion
+    return {"measuredMsByClass": {key: round(value, 2) for key, value in by_class.items()},
+            "unattributedGapMs": round(gap_ms, 2), "unattributedGapCount": gap_count}
 
 
 def frame_name(session_path: Path, evidence: dict[str, Any] | None) -> str | None:

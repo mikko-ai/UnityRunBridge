@@ -7,6 +7,7 @@ import math
 import os
 import shutil
 import socket
+import statistics
 import sqlite3
 import struct
 import subprocess
@@ -189,15 +190,17 @@ def run_visual(base, unity, width, height, *, watch=False, model=False, records=
         "gameplay": {"enabled": True, "whitelist": [FOCUS]},
         "capture": {"screenshot": {"enabled": True, "allowAgentRequest": True, "agentImageAccess": "allow"}},
     }
+    # The synthetic Editor must not compete for the user's active project's Bridge port.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        fixture_bridge = {"preferredPort": probe.getsockname()[1]}
     if locate_baseline:
         shutil.copyfile(FIXTURES / "UiLocateBaselineReset.cs", project / "Assets/UiLocateBaselineReset.cs")
         demo_settings["gameplay"]["whitelist"].append(BASELINE_RESET)
-        # Do not compete with the user's open Unity Editor for the default Bridge port.
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            demo_settings["bridge"] = {"preferredPort": probe.getsockname()[1]}
     if upm is None:
-        write_json(config, demo_settings)
+        write_json(config, {**demo_settings, "bridge": fixture_bridge})
+    else:
+        write_json(config, {**json.loads(config.read_text()), "bridge": fixture_bridge})
     editor = subprocess.Popen([str(unity), "-projectPath", str(project), "-logFile", str(project / "editor.log"), "-executeMethod", "PrepareGameView.Setup"],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -821,11 +824,324 @@ def terminate(process):
             process.wait()
 
 
+def pointer_control(project, command):
+    pending = project / "pointer-control.pending"
+    pending.write_text(command)
+    pending.rename(project / "pointer-control.request")
+
+
+def pointer_control_reply(project, command, marker):
+    reply = project / marker
+    reply.unlink(missing_ok=True)
+    pointer_control(project, command)
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if reply.is_file():
+            value = reply.read_text()
+            if value:
+                return value
+        time.sleep(.05)
+    raise AssertionError(f"{project}: fixture command {command!r} did not reply")
+
+
+def assert_no_virtual_pointer(project):
+    value = pointer_control_reply(project, "inspect", "pointer-device-count.txt")
+    assert value == "0", (project, "virtual device remains registered", value)
+
+
+def sample_alternate_view(project):
+    value = pointer_control_reply(project, "alternate-view", "pointer-alternate-view.txt")
+    assert value != "unavailable", (project, "alternate Game View could not be created")
+    original, alternate, focused = map(int, value.split(","))
+    assert original and alternate and original != alternate, value
+    return {"originalViewId": original, "alternateViewId": alternate, "focusedViewId": focused}
+
+
+def close_alternate_view(project):
+    value = pointer_control_reply(project, "close-alternate", "pointer-alternate-closed.txt")
+    assert value == "closed", value
+
+
+def verify_pointer_refusal(project, code, *, evidence):
+    # Valid on the wire but too small for this fixture's view. If focus changes during
+    # the check, the reference-size guard still prevents dispatch.
+    track = project / "refused-trajectory.json"
+    write_json(track, {"referenceWidth": 2, "referenceHeight": 2, "points": [
+        {"atMs": 0, "x": 0, "y": 0},
+        {"atMs": 500, "x": 1, "y": 0},
+    ]})
+    reply = cli(project, "game-view-gesture", "run", "--backend", "input-system",
+                "--trajectory", track, "--frame-token", "0" * 32, expected=code)
+    status = cli(project, "game-view-gesture", "status")
+    assert reply.get("jobId") is None and status["activeJobId"] is None, (reply, status)
+    assert reply["message"] == status["message"], (reply, status)
+    assert_no_virtual_pointer(project)
+    write_json(project / evidence, {"reply": reply, "status": status, "virtualDeviceCount": 0})
+
+
+class PointerForegroundUnavailable(AssertionError):
+    """The integration could not start; do not count a foreground run as tested."""
+
+
+def run_pointer_input_probe(base, unity, *, rotate_camera, backend, input_mode, upm=None, focus_timeout=90):
+    title = "camera" if rotate_camera else "world-object"
+    deps = {"com.mk.unity-agent-bridge": f"file:{upm or BRIDGE}",
+            "com.unity.modules.jsonserialize": "1.0.0", "com.unity.modules.physics": "1.0.0"}
+    if input_mode != "legacy":
+        deps["com.unity.inputsystem"] = "1.7.0"
+    project = project_at(base, title, deps)
+    if input_mode != "legacy":
+        flag = 1 if input_mode == "input-system" else 2
+        (project / "ProjectSettings/ProjectSettings.asset").write_text(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\n"
+            f"PlayerSettings:\n  serializedVersion: 26\n  productName: PointerFixture\n  activeInputHandler: {flag}\n"
+        )
+    for directory in ("Assets/Editor", "Assets/Scenes"):
+        (project / directory).mkdir()
+    shutil.copyfile(FIXTURES / "PointerInputFixture.cs", project / "Assets/PointerInputFixture.cs")
+    shutil.copyfile(FIXTURES / "PreparePointerInput.cs", project / "Assets/Editor/PreparePointerInput.cs")
+    if rotate_camera:
+        (project / "rotate-camera.fixture").touch()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        write_json(project / ".unity-agent/config.json", {"version": 1, "bridge": {"preferredPort": probe.getsockname()[1]},
+                   "capture": {"screenshot": {"enabled": True, "allowAgentRequest": True, "agentImageAccess": "allow"}}})
+    editor = subprocess.Popen([str(unity), "-projectPath", str(project), "-logFile", str(project / "editor.log"),
+                               "-executeMethod", "PreparePointerInput.Setup"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for_editor(project, editor, title)
+        if backend == "production":
+            verify_pointer_refusal(project, "not_in_play_mode", evidence="production-refused-edit-mode.json")
+        cli(project, "play", "--scene", "Assets/Scenes/PointerInput.unity", timeout=70)
+        if backend == "production":
+            first = cli(project, "snapshot")
+            second = cli(project, "snapshot")
+            assert first["gestureFrameToken"] != second["gestureFrameToken"], (first, second)
+            assert first["referenceScreen"] == second["referenceScreen"], (first, second)
+            verify_player_gesture(project, title, focus_timeout=focus_timeout)
+            return
+        marker = project / "pointer-driver.txt"
+        for mode in ("click", "drag"):
+            marker.unlink(missing_ok=True)
+            request = project / "pointer-proof.pending"
+            request.write_text(f"{backend}:{mode}")
+            request.rename(project / "pointer-proof.request")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if marker.exists() and marker.read_text():
+                    break
+                time.sleep(0.05)
+            outcome = marker.read_text() if marker.is_file() else "timeout"
+            assert outcome == "dispatched", f"{title} {mode} ({backend}): {outcome}"
+            player = project / "pointer-player.json"
+            for _ in range(40):
+                try:
+                    observation = json.loads(player.read_text())
+                    break
+                except (ValueError, FileNotFoundError):
+                    time.sleep(0.01)
+            else:
+                raise AssertionError("Player input fixture did not write an observation")
+            write_json(project / f"input-{mode}.json", observation)
+            assert observation["backend"] == ("legacy" if input_mode == "legacy" else "input-system"), observation
+            assert not observation["pressed"], observation
+            if mode == "click":
+                assert (observation["down"] == observation["up"] == 1 and observation["moved"] == 0
+                        and observation["targetChange"] == 0), observation
+            else:
+                assert observation["down"] == observation["up"] == 2, observation
+                assert (observation["moved"] >= 3 and abs(observation["displacement"]) >= 30
+                        and abs(observation["targetChange"]) > .25), observation
+            print(f"{title} {mode}: {observation}", flush=True)
+        if backend == "input-system":
+            assert_no_virtual_pointer(project)
+            previous = (observation["width"], observation["height"])
+            resized = pointer_control_reply(project, "resize", "pointer-resize.txt")
+            assert resized != "unsupported", (title, "resize control unavailable")
+            requested = tuple(map(int, resized.split("x")))
+            assert requested != previous, (title, previous, requested)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                try:
+                    current = json.loads(player.read_text())
+                    if (current["width"], current["height"]) == requested:
+                        break
+                except (OSError, ValueError):
+                    pass
+                time.sleep(.05)
+            else:
+                raise AssertionError((title, "Player did not observe requested resolution", requested))
+            alternate = sample_alternate_view(project)
+            close_alternate_view(project)
+            cli(project, "stop")
+            assert_no_virtual_pointer(project)
+            write_json(project / "pointer-fixture-controls.json", {
+                "previousSize": previous, "resizedSize": requested, "virtualDeviceCountAfterStop": 0,
+                "alternateView": alternate,
+            })
+    finally:
+        terminate(editor)
+
+
+def verify_player_gesture(project, title, *, focus_timeout):
+    entry = "game-view-gesture"
+    state_file = project / "pointer-player.json"
+
+    def player():
+        try:
+            return json.loads(state_file.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def until(read, check, label, timeout=10):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            value = read()
+            if check(value):
+                return value
+            time.sleep(.05)
+        raise AssertionError((title, label, value))
+
+    def status():
+        return cli(project, entry, "status")
+
+    def focus():
+        pointer_control(project, "focus")
+        info = status()
+        if not info.get("ready"):
+            print(f"{title}: focus this fixture's Game tab (not the game image) within {focus_timeout}s "
+                  f"({info.get('reason')})", flush=True)
+        try:
+            return until(status, lambda r: r.get("ready") is True, "front Game View", timeout=focus_timeout)
+        except AssertionError as exc:
+            last = status()
+            if last.get("ready") is True:
+                return last
+            code = last.get("reason")
+            if code in {"game_view_application_background", "game_view_not_focused"}:
+                verify_pointer_refusal(project, code, evidence="production-refused-unfocused.json")
+                print(f"{title}: {code}, no job or virtual device created", flush=True)
+                raise PointerForegroundUnavailable((title, code)) from exc
+            raise
+
+    def job(job_id):
+        return cli(project, entry, "status", "--job-id", job_id)["job"]
+
+    def trajectory(info, name, duration=500, wrong_size=False):
+        w, h = info["referenceWidth"], info["referenceHeight"]
+        path = project / f"{name}-trajectory.json"
+        write_json(path, {"referenceWidth": w + int(wrong_size), "referenceHeight": h, "points": [
+            {"atMs": 0, "x": int(w * .35), "y": int(h * .5)},
+            {"atMs": duration, "x": int(w * .50), "y": int(h * .5)},
+        ]})
+        return path
+
+    info = focus()
+    assert info["backends"] == ["input-system"], info
+    track = trajectory(info, "valid")
+    wrong = trajectory(info, "wrong-size", wrong_size=True)
+    negative_frame = cli(project, "snapshot")
+    reference_args = ("--frame-token", negative_frame["gestureFrameToken"])
+    cli(project, entry, "run", "--backend", "legacy", "--trajectory", track, *reference_args,
+        expected="pointer_backend_unavailable")
+    cli(project, entry, "run", "--backend", "input-system", "--trajectory", wrong, *reference_args,
+        expected="game_view_resized")
+    change = pointer_control_reply(project, "change-scene", "pointer-scene-change.txt")
+    before_scene, after_scene = map(int, change.split(","))
+    assert before_scene != after_scene, change
+    now = status()
+    assert (now["referenceWidth"], now["referenceHeight"]) == (info["referenceWidth"], info["referenceHeight"]), now
+    stale = cli(project, entry, "run", "--backend", "input-system", "--trajectory", track, *reference_args,
+                expected="gesture_frame_stale", save="production-refused-stale-frame.json")
+    assert stale.get("jobId") is None and status()["activeJobId"] is None, stale
+    assert_no_virtual_pointer(project)
+    run = cli(project, "agent-run", "start", "--name", "generic-pointer")
+    sid = run["sessionId"]
+    common = ("agent-run", "step", "--session-id", sid, "--why", "记录玩家输入和场景反应")
+    snapshot = cli(project, *common, "--", "snapshot")
+    ready = focus()
+    assert snapshot["referenceScreen"] == {"width": ready["referenceWidth"], "height": ready["referenceHeight"]}, ready
+    before = until(player, lambda p: p and not p.get("pressed") and not p.get("virtualPresent"),
+                   "initial pointer released")
+    success = cli(project, *common, "--frame", Path(snapshot["path"]).name, "--", entry, "run",
+                  "--backend", "input-system", "--trajectory", track, save="production-gesture.json")
+    assert success["inputDispatched"] and success["released"] and success["auditAvailable"], success
+    evidence = until(player, lambda p: p.get("up") == before["up"] + 1 and not p.get("pressed") and not p.get("virtualPresent"),
+                     "player saw normal release and device was removed")
+    assert evidence["down"] - before["down"] == 1 and evidence["moved"] - before["moved"] >= 3, (before, evidence)
+    assert abs(evidence["targetChange"] - before["targetChange"]) > .25, (before, evidence)
+    # A tool receipt is not a scene assertion. Verify independently and preserve the explicit distinction.
+    write_json(project / "scene-after-gesture.json", evidence)
+    finish = cli(project, "agent-run", "finish", "--session-id", sid, expected="agent_run_unverified")
+    assert finish["status"] == "unverified", finish
+    indexed = cli(project, "runs", "show", f"agent:{sid}")["record"]
+    assert indexed["steps"][-1]["gesture"]["released"] is True and indexed["steps"][-1]["screenshot"], indexed
+
+    def start_long(kind):
+        info = focus()
+        path = trajectory(info, kind, duration=2300)
+        token = cli(project, "snapshot")["gestureFrameToken"]
+        accepted = cli(project, entry, "run", "--backend", "input-system", "--trajectory", path,
+                       "--frame-token", token, "--no-wait")
+        j = accepted["jobId"]
+        until(player, lambda p: p.get("pressed") is True and p.get("virtualPresent") is True,
+              f"{kind} observed down from virtual pointer")
+        return j, path, info, token
+
+    def fail_checks(j, expected, label):
+        record = until(lambda: job(j), lambda r: r.get("status") in ("failed", "succeeded"), label)
+        assert record["status"] == "failed" and record["errorCode"] in expected, record
+        assert record["result"]["released"] is True and record["result"]["inputDispatched"], record
+        assert status()["activeJobId"] is None
+        assert_no_virtual_pointer(project)
+        write_json(project / f"production-{label}.json", record)
+
+    j, path, _, token = start_long("cancel")
+    cli(project, entry, "run", "--backend", "input-system", "--trajectory", path, "--frame-token", token,
+        expected="interaction_busy")
+    cli(project, entry, "cancel", "--job-id", j + "-wrong", expected="pointer_job_not_running")
+    cli(project, entry, "cancel", "--job-id", j)
+    fail_checks(j, {"gesture_cancelled"}, "cancel")
+    until(player, lambda p: p.get("virtualPresent") is False and not p.get("pressed", True),
+          "no held virtual pointer after cancellation")
+    j, _, _, _ = start_long("focus")
+    pointer_control(project, "blur")
+    fail_checks(j, {"game_view_not_focused", "game_view_application_background"}, "focus-loss")
+    j, _, _, _ = start_long("window-switch")
+    alternate = sample_alternate_view(project)
+    try:
+        assert alternate["focusedViewId"] == alternate["alternateViewId"], alternate
+        fail_checks(j, {"game_view_not_primary", "gesture_context_changed", "game_view_unavailable"}, "window-switch")
+        write_json(project / "production-alternate-window.json", alternate)
+    finally:
+        close_alternate_view(project)
+    j, _, previous, _ = start_long("resize")
+    resized = pointer_control_reply(project, "resize", "pointer-resize.txt")
+    assert resized != "unsupported", (title, "resize control unavailable")
+    fail_checks(j, {"gesture_context_changed", "game_view_unavailable"}, "resize-in-flight")
+    requested = tuple(map(int, resized.split("x")))
+    assert requested != (previous["referenceWidth"], previous["referenceHeight"]), (previous, requested)
+    until(status, lambda r: (r.get("referenceWidth"), r.get("referenceHeight")) == requested,
+          "viewport really changed")
+    j, _, _, _ = start_long("stall")
+    assert pointer_control_reply(project, "stall", "pointer-stall.txt") == "stalled"
+    fail_checks(j, {"job_timeout", "gesture_frame_stalled"}, "stall")
+    j, _, _, _ = start_long("exit")
+    cli(project, "stop")
+    fail_checks(j, {"gesture_play_mode_ended", "not_in_play_mode"}, "exit-play-mode")
+    print(f"{title}: player moved, audit retained, wrong size/backend refused, "
+          "cancel/focus/window switch/resize/stall/exit released", flush=True)
+
+
 def verify_watch(project):
     command = [sys.executable, "-m", "unityctl.cli", "--project", str(project)]
     watcher = subprocess.Popen([*command, "watch"], stdout=subprocess.PIPE, text=True)
     try:
-        url = json.loads(watcher.stdout.readline())["url"]
+        startup = json.loads(watcher.stdout.readline())
+        url = startup["url"]
+        fixed_url = None
+        fixed_id = None
         for expected in ("passed", "failed"):
             steps = [
                 {"action": "open-scene", "scene": "Assets/Scenes/UiReview.unity"},
@@ -854,6 +1170,18 @@ def verify_watch(project):
                             state = json.load(response)
                         events = state["events"]
                         this_run = events and events[0].get("name") == f"watch-{expected}"
+                        if this_run and state["sessionId"] != fixed_id:
+                            previous_url, previous_id = fixed_url, fixed_id
+                            fixed_id = state["sessionId"]
+                            fixed_url = startup["sessionUrlTemplate"].replace("{sessionId}", quote(fixed_id, safe=""))
+                            if previous_url:
+                                with urlopen(previous_url + "state", timeout=4) as response:
+                                    assert json.load(response)["sessionId"] == previous_id
+                        if this_run:
+                            with urlopen(fixed_url + "state", timeout=4) as response:
+                                state = json.load(response)
+                            assert state["scope"] == "session" and state["sessionId"] == fixed_id, state
+                            events = state["events"]
                         if this_run and state["status"] == "running" and run.poll() is None:
                             observed_live |= any(row["type"] == "step-started" for row in events)
                             observed_live_marker |= any(row.get("marker") for row in events)
@@ -872,7 +1200,7 @@ def verify_watch(project):
                     assert frame["id"] == ("after-click" if expected == "passed" else "check-focus"), frame
                     if expected == "failed":
                         assert frame["status"] == "failed", frame
-                    frame_url = url + f"frame/{quote(state['sessionId'])}/{quote(frame['frame'])}"
+                    frame_url = fixed_url + f"frame/{quote(state['sessionId'])}/{quote(frame['frame'])}"
                     with urlopen(frame_url, timeout=4) as response:
                         assert response.read(8) == b"\x89PNG\r\n\x1a\n"
                     write_json(project / f"watch-{expected}-evidence.json", {
@@ -880,7 +1208,7 @@ def verify_watch(project):
                         "observedClickMarkerBeforeExit": observed_live_marker,
                         "state": state,
                     })
-                    print(f"watch-{expected}: live steps, click marker, final frame and replay verified", flush=True)
+                    print(f"watch-{expected}: fixed session, live steps, click marker and saved frame verified", flush=True)
                 finally:
                     terminate(run)
     finally:
@@ -890,8 +1218,9 @@ def verify_watch(project):
 def verify_agent_watch(project):
     # CI uses the known center of the synthetic demo, not a vision model.
     command = [sys.executable, "-m", "unityctl.cli", "--project", str(project)]
-    run = cli(project, "agent-run", "start", "--name", "agent-delivery")
+    run = cli(project, "agent-run", "start", "--name", "agent-delivery", "--record-console")
     session_id = run["sessionId"]
+    assert run["consoleCapture"]["state"] == "collecting", run
     watcher = subprocess.Popen([*command, "watch", "--session-id", session_id],
                                stdout=subprocess.PIPE, text=True)
     try:
@@ -926,11 +1255,13 @@ def verify_agent_watch(project):
             assert response.read(8) == b"\x89PNG\r\n\x1a\n"
         write_json(project / "agent-watch-live-evidence.json", live)
         step("退出演示 Play Mode", "stop")
-        assert cli(project, "agent-run", "finish", "--session-id", session_id)["status"] == "passed"
+        finish = cli(project, "agent-run", "finish", "--session-id", session_id)
+        assert finish["status"] == "passed" and finish["consoleCapture"]["state"] == "recorded", finish
         record = cli(project, "runs", "show", f"agent:{session_id}", save="unified-agent.json")["record"]
         assert len(record["steps"]) == 6 and record["status"] == "passed", record
         assert any(row.get("verification", {}).get("actual") == "confirm" for row in record["steps"])
         assert any(row.get("marker") and Path(row["screenshot"]).is_file() for row in record["steps"])
+        assert record["consoleCapture"]["available"] and "capture" in record["timing"]["measuredMsByClass"], record
         print("agent-delivery: live intent, actual command, click marker and verification; history preserved", flush=True)
     finally:
         terminate(watcher)
@@ -990,7 +1321,7 @@ def verify_run_index(work, unity, upm=None):
     print("Combined run index: Agent, Scenario, UTF and Midscene local evidence", flush=True)
 
 
-def run_state_routes(base, unity, kind, upm=None):
+def run_state_routes(base, unity, kind, upm=None, *, compare_agent=False):
     """Actual Game View + scoped UGUI fixture, no accounts, no model or adapter."""
     from unityctl import __version__
     from unityctl.client import BridgeClient
@@ -1011,6 +1342,8 @@ def run_state_routes(base, unity, kind, upm=None):
         port.bind(("127.0.0.1", 0))
         write_json(project / ".unity-agent/config.json", {
             "version": 1, "unityVersion": "2022.3.62f2", "bridge": {"preferredPort": port.getsockname()[1]},
+            **({"capture": {"screenshot": {"enabled": True, "allowAgentRequest": True,
+                                         "agentImageAccess": "allow", "maxPerSession": 120}}} if compare_agent else {}),
             "gameplay": {"enabled": True, "whitelist": [probe_prefix + "Setup"],
                          "routeProbes": [probe_prefix + probe for probe in
                                          ("WindowOpen", "Level", "Visit", "BrokenRead", "SlowRead")]},
@@ -1190,6 +1523,81 @@ def run_state_routes(base, unity, kind, upm=None):
             check_run("popup-missing", filename, "missing-popup", selected="first", callbacks=1, failure="assertion_failed")
             fixed_branch, seed = repeat, "repeat"
 
+        if compare_agent:
+            if kind == "event":
+                perf_scenario = branch("perf-loaded", ui("wait-for", "loaded", "Panel/Entry", interactable=True), *enter)
+                routefile = rule("perf-loaded-rule", [{**rules[0], "scenario": perf_scenario}, *rules[1:]], facts)
+                seed = "delayed-open"
+            else:
+                routefile = filename
+
+            def speed_sample(pair, mode):
+                setup(seed)
+                start = time.perf_counter_ns()
+                if mode == "scenario":
+                    run = cli(project, "scenario", "run-routes", routefile, "--observe-frames", "keyframes",
+                              "--session", f"speed-{mode}-{pair}")
+                    assert run["scenario"]["status"] == "passed", run
+                else:
+                    run = cli(project, "agent-run", "start", "--name", f"speed-{mode}-{pair}")
+
+                    def step(*argv, options=()):
+                        return cli(project, "agent-run", "step", "--session-id", run["sessionId"],
+                                   "--why", "合成场景逐步操作对照", *options, "--", *argv)
+
+                    # Deterministic Agent-style baseline; no fabricated model wait or model use.
+                    if kind == "popup":
+                        step("hierarchy", "inspect", "RouteCanvas/Repeat", "--scene", "Routes",
+                             options=("--expect", "node.activeInHierarchy=true"))
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        state = step("hierarchy", "inspect", "RouteCanvas/Panel/Entry", "--scene", "Routes")
+                        if state["node"]["interactable"]:
+                            break
+                        time.sleep(.1)
+                    else:
+                        raise AssertionError((kind, "known entry did not become ready"))
+                    before = step("snapshot")
+                    rw, rh = before["referenceScreen"]["width"], before["referenceScreen"]["height"]
+                    iw, ih = before["width"], before["height"]
+                    step("click-at", "--x", iw / 2, "--y", ih / 2, "--image-width", iw, "--image-height", ih,
+                         "--reference-width", rw, "--reference-height", rh,
+                         options=("--frame", Path(before["path"]).name))
+                    step("hierarchy", "inspect", "RouteCanvas/Result", "--scene", "Routes",
+                         options=("--expect", "node.activeInHierarchy=true"))
+                    step("snapshot")
+                    assert cli(project, "agent-run", "finish", "--session-id", run["sessionId"])["status"] == "passed"
+                wall = (time.perf_counter_ns() - start) / 1_000_000
+                assert setup("count") == 1, (kind, mode, pair, run)
+                pictures = list((Path(run["sessionPath"]) / "artifacts").glob("*.png"))
+                assert len(pictures) == (1 if mode == "scenario" else 2), (kind, mode, pictures)
+                return {"mode": mode, "pair": pair, "wallMs": wall, "screenshots": len(pictures),
+                        "sessionId": run["sessionId"], "modelCalls": 0}
+
+            setup("covered" if kind == "event" else "missing-popup")
+            negative = cli(project, "scenario", "run-routes", routefile, "--observe-frames", "keyframes",
+                           "--session", "speed-negative", expected="scenario_failed")
+            assert negative["scenario"]["status"] == "failed"
+            negative_steps = [row for row in negative["scenario"]["steps"] if row["status"] == "failed"]
+            assert negative_steps and Path(negative_steps[0]["evidence"]["screenshotPath"]).is_file(), negative
+            for pair in range(21):
+                for mode in (("agent", "scenario") if pair % 2 == 0 else ("scenario", "agent")):
+                    samples.append(speed_sample(pair, mode))
+            results = {}
+            for mode in ("agent", "scenario"):
+                rows = [row for row in samples if row["mode"] == mode and row["pair"] > 0]
+                times = sorted(row["wallMs"] for row in rows)
+                results[mode] = {"n": len(times), "p50Ms": round(statistics.median(times), 2),
+                                 "p95Ms": round(times[math.ceil(len(times) * .95) - 1], 2),
+                                 "screenshots": sum(row["screenshots"] for row in rows), "modelCalls": 0}
+            reduction = round(100 * (1 - results["scenario"]["p50Ms"] / results["agent"]["p50Ms"]), 2)
+            write_json(project / "agent-speed.json", {"fixture": kind, "samples": samples, "summary": results,
+                       "p50ReductionPercent": reduction, "meetsP50Target": reduction >= 30.0,
+                       "negativeFalsePasses": 0, "negativeRun": negative["sessionId"]})
+            print(f"{kind}: Agent / Scenario 20 pairs, p50 reduction {reduction}% ({project / 'agent-speed.json'})",
+                  flush=True)
+            return
+
         fixed = ("scenario", "run", project / fixed_branch, "--observe")
         routed = ("scenario", "run-routes", filename)
 
@@ -1239,12 +1647,19 @@ def run_state_routes(base, unity, kind, upm=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("utf", "visual", "watch", "records", "delivery", "model", "locate-baseline", "ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "indexed-viewport", "indexed-viewport-baseline", "state-routes", "all"))
+    parser.add_argument("suite", choices=("utf", "visual", "watch", "records", "delivery", "model", "locate-baseline", "ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "indexed-viewport", "indexed-viewport-baseline", "state-routes", "agent-speed", "pointer-input-probe", "all"))
     parser.add_argument("--allow-model-requests", action="store_true", help="仅用于 model，确认允许发送演示画面")
     parser.add_argument("--upm", type=Path, help="本地 UPM .tgz，供分发、索引和条件路由实测使用")
     parser.add_argument("--unity", type=Path, default=os.environ.get("UNITY_BIN"))
     parser.add_argument("--output", type=Path, default=ROOT / ".tmp" / "unity-smoke")
+    parser.add_argument("--pointer-backend", choices=("queue", "window", "mac-targeted", "input-system", "production"), default="window",
+                        help="只用于 pointer-input-probe；显式选择夹具投递路径，不自动回退")
+    parser.add_argument("--pointer-input-mode", choices=("legacy", "input-system", "both"), default="legacy")
+    parser.add_argument("--pointer-focus-timeout", type=int, default=90,
+                        help="正式手势验收等待其专用 Game 页切到前台的秒数（5–600）")
     args = parser.parse_args()
+    if not 5 <= args.pointer_focus_timeout <= 600:
+        parser.error("--pointer-focus-timeout must be between 5 and 600")
     if not __debug__:
         parser.error("run this smoke test without Python optimization (assertions must be active)")
     if args.suite == "model":
@@ -1263,7 +1678,7 @@ def main():
         parser.error("delivery requires --upm pointing to a local .tgz")
     if args.suite == "indexed-legacy" and not args.upm:
         parser.error("indexed-legacy requires a local 0.4.x UPM tarball")
-    if args.suite in {"ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "indexed-viewport", "indexed-viewport-baseline", "state-routes"} and args.upm and (args.upm.suffix != ".tgz" or not args.upm.is_file()):
+    if args.suite in {"ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "indexed-viewport", "indexed-viewport-baseline", "state-routes", "agent-speed", "pointer-input-probe"} and args.upm and (args.upm.suffix != ".tgz" or not args.upm.is_file()):
         parser.error(f"{args.suite} requires --upm pointing to a local .tgz")
     unity = args.unity
     if unity and unity.suffix == ".app":
@@ -1303,9 +1718,24 @@ def main():
                              baseline=args.suite == "indexed-viewport-baseline")
     if args.suite == "indexed-scale":
         run_index_scale(work, unity.resolve(), args.upm.resolve() if args.upm else None)
-    if args.suite == "state-routes":
+    if args.suite in {"state-routes", "agent-speed"}:
         for fixture in ("event", "popup"):
-            run_state_routes(work, unity.resolve(), fixture, args.upm.resolve() if args.upm else None)
+            run_state_routes(work, unity.resolve(), fixture, args.upm.resolve() if args.upm else None,
+                             compare_agent=args.suite == "agent-speed")
+    if args.suite == "pointer-input-probe":
+        if args.pointer_backend in ("input-system", "production") and args.pointer_input_mode == "legacy":
+            parser.error("input-system backend requires --pointer-input-mode input-system or both")
+        unfocused = []
+        for rotate_camera in (False, True):
+            try:
+                run_pointer_input_probe(work, unity.resolve(), rotate_camera=rotate_camera,
+                                        backend=args.pointer_backend, input_mode=args.pointer_input_mode,
+                                        upm=args.upm.resolve() if args.upm else None,
+                                        focus_timeout=args.pointer_focus_timeout)
+            except PointerForegroundUnavailable as exc:
+                unfocused.append(exc.args[0])
+        if unfocused:
+            raise PointerForegroundUnavailable(f"No foreground acceptance for {unfocused}; see {work}")
     if args.suite == "records":
         verify_run_index(work, unity.resolve())
     if args.suite == "delivery":
