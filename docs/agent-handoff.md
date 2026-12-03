@@ -12,6 +12,7 @@
 - 确定性验证优先用 UTF（EditMode / PlayMode）或 Scenario。当前 Agent 可直接读取 Game View PNG、选择坐标并通过 `agent-run` 记录操作。只读的本地中文 `watch` 显示主动提供的操作理由、命令、点击落点和断言，不显示内部推理；画面是按步骤更新的截图，不是视频。
 - 0.6.0 分支新增 [UI 索引](unityctl-ui-index.md)：静态 Prefab 同步、SQLite 离线发现与独立用途注释；已保存实例在 Edit Mode 绑定，在 Play Mode 才核验和非强制点击。UGUI 之外仍依赖当前 Hierarchy/截图，不自动改用旧点击。
 - `watch` 不调用模型，不需要 Midscene。Midscene 是独立可选适配器；其自主视觉判断才需要模型。不要默认发送截图、开启 Gameplay 权限或暴露回环端口。Agent、Scenario、UTF、Midscene 四类历史记录统一通过 `unityctl runs list/show` 查询；并非四类都能实时监看。
+- 当前实时视觉开发见 [P0–P3 实施计划](superpowers/plans/2026-12-01-realtime-vision-control.md) 与 [连续视觉使用说明](unityctl-realtime-vision.md)。`doctor --realtime-vision` 只读核验；`vision run` 使用独立 OpenCV 环境、默认不保留画面。普通步骤 Watch 与 `watch --realtime --session-id ID` 的同源只读预览分开。实际验收仍以计划记录的证据为准。
 - 普通 GitHub CI 只跑 Python、无模型 Midscene 适配器和 UPM 包校验，不运行 Unity，不恢复自托管 Mac Runner。Unity 实机回归在本机。Release 是独立的标签发布流程；未获授权，不创建或推送标签、不发布。
 
 ## 主要代码入口

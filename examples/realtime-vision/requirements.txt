@@ -1,0 +1,3 @@
+# Optional sidecar only; never installed with the default unityctl or Unity package.
+numpy==2.2.6
+opencv-python-headless==4.13.0.92

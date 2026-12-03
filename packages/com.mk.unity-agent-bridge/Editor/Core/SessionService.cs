@@ -23,6 +23,10 @@ namespace Mk.UnityAgentBridge.Editor
         private static int sequence;
         private static int runIndex;
 
+        // The same public session ID can be ended and reopened in the same editor.
+        // Runtime leases must bind the lifetime, not just the user-provided ID.
+        internal static long Lifetime { get; private set; }
+
         public static bool HasActiveSession => logWriter != null;
         public static string CurrentSessionId => currentSessionId;
         public static string CurrentSessionPath => currentSessionPath;
@@ -53,6 +57,7 @@ namespace Mk.UnityAgentBridge.Editor
             // session 在 Play Mode 进行中启动（如 play 收到 already_playing）时，把正在进行的这一轮记为 run 1。
             runIndex = EditorApplication.isPlaying ? 1 : 0;
             logWriter = new SessionLogWriter(logPath);
+            Lifetime++;
             Application.logMessageReceived += OnLogMessageReceived;
             EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
             RememberSession(currentSessionId, currentSessionPath);
@@ -84,6 +89,7 @@ namespace Mk.UnityAgentBridge.Editor
             EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
             logWriter.Dispose();
             logWriter = null;
+            Lifetime++;
             currentSessionId = string.Empty;
             currentSessionPath = string.Empty;
             sequence = 0;
@@ -119,6 +125,7 @@ namespace Mk.UnityAgentBridge.Editor
             sequence = SessionState.GetInt(SequenceKey, 0);
             runIndex = SessionState.GetInt(RunIndexKey, 0);
             logWriter = new SessionLogWriter(logPath);
+            Lifetime++;
             Application.logMessageReceived -= OnLogMessageReceived;
             Application.logMessageReceived += OnLogMessageReceived;
             EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;

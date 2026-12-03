@@ -5,7 +5,9 @@ import argparse
 import json
 import math
 import os
+import secrets
 import shutil
+import signal
 import socket
 import statistics
 import sqlite3
@@ -13,7 +15,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import urlopen
@@ -100,14 +104,14 @@ def run_utf(base, unity, project=None):
         print(f"{job}: {report['status']} ({report['reportPath']})", flush=True)
 
 
-def wait_for_editor(project, process, dimensions):
+def wait_for_editor(project, process, dimensions, *, game_view_marker=True):
     deadline = time.monotonic() + 120
     marker = project / "game-view-ready.txt"
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"Unity exited before handshake: {process.returncode}")
-        if marker.is_file():
-            message = marker.read_text()
+        if not game_view_marker or marker.is_file():
+            message = marker.read_text() if game_view_marker else "ready"
             if message and message != "ready":
                 raise RuntimeError(f"Game View {dimensions}: {message}")
             if message == "ready":
@@ -169,6 +173,118 @@ def verify_delivery_setup(project, unity, upm):
     cli(project, "config", "validate", save="delivery-config.json")
     cli(project, "skills", "init", save="delivery-skills.json")
     assert (project / ".agents/skills/unityctl/SKILL.md").is_file()
+
+
+def verify_realtime_package_doctor(base, unity, upm, expectation, *, reload=False):
+    project = project_at(base, "package-doctor", {
+        "com.mk.unity-agent-bridge": f"file:{upm}", "com.unity.inputsystem": "1.7.0",
+    })
+    (project / "ProjectSettings/ProjectSettings.asset").write_text(
+        "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\n"
+        "PlayerSettings:\n  serializedVersion: 26\n  productName: DeliveryFixture\n  activeInputHandler: 2\n"
+    )
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        write_json(project / ".unity-agent/config.json", {
+            "version": 1, "bridge": {"preferredPort": probe.getsockname()[1]},
+            "capture": {"realtime": {"enabled": True},
+                        "screenshot": {"enabled": True, "allowAgentRequest": True, "agentImageAccess": "allow"}},
+        })
+    write_json(project / ".unity-agent/config.local.json", {"unityExecutablePath": str(unity)})
+    if reload:
+        folder = project / "Assets/Editor"
+        folder.mkdir()
+        shutil.copyfile(FIXTURES / "PrepareHeadlessReload.cs", folder / "PrepareHeadlessReload.cs")
+    editor = subprocess.Popen([str(unity), "-batchmode", "-nographics", "-projectPath", str(project),
+                               "-logFile", str(project / "editor.log")],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for_editor(project, editor, "package-doctor", game_view_marker=False)
+        pack = json.loads((project / "Packages/packages-lock.json").read_text())["dependencies"]
+        assert pack["com.mk.unity-agent-bridge"]["source"] == "local-tarball", pack
+        present = expectation == "available"
+        expected = "vision_not_ready" if present else "bridge_capability_missing"
+        realtime = cli(project, "doctor", "--realtime-vision", expected=expected, save="package-doctor.json")
+        assert realtime["versions"]["loadedBridgeVersion"], realtime
+        states = {item["state"] for item in realtime["requirements"]}
+        if present:
+            assert states == {"available"} and realtime["realtimeVision"]["ready"] is False, realtime
+            assert "input-system" in realtime["realtimeVision"]["continuousBackends"], realtime
+        else:
+            assert states == {"missing"} and realtime["realtimeVision"] is None, realtime
+        print(f"Package Bridge {expectation}: {expected}", flush=True)
+        if reload:
+            verify_headless_domain_reload(project, editor)
+    finally:
+        terminate(editor)
+
+
+def verify_headless_domain_reload(project, editor):
+    from unityctl.client import BridgeClient, BridgeClientError
+    from unityctl.discovery import read_bridge_info
+    from unityctl.realtime_vision import VisionStream
+
+    def marker(name, seconds=35):
+        file = project / name
+        until = time.monotonic() + seconds
+        while time.monotonic() < until and editor.poll() is None:
+            if file.is_file():
+                value = file.read_text()
+                if value:
+                    return value
+            time.sleep(.05)
+        raise AssertionError(f"missing reload marker: {name}, editor exit: {editor.poll()}")
+
+    def assert_no_stream(client, unissued_lease):
+        readiness = client.get("vision/v1/status")
+        assert readiness["streamActive"] is False and readiness["ready"] is False, readiness
+        with_stream = VisionStream(client)
+        with_stream.lease = unissued_lease
+        try:
+            with_stream.latest()
+        except BridgeClientError as exc:
+            assert exc.code == "vision_stream_closed", exc.code
+        else:
+            raise AssertionError("an unissued stream was not rejected")
+        finally:
+            with_stream.connection.close()
+
+    original_domain = marker("package-reload-ready.txt")
+    original = read_bridge_info(project)
+    assert original.pid == editor.pid, "wrong Unity instance before reload"
+    client = BridgeClient(original.base_url, original.token)
+    session_id = "headless-reload-" + secrets.token_hex(6)
+    session = project / ".unity-agent" / "sessions" / session_id
+    session.mkdir(parents=True)
+    client.start_session(session_id, str(session))
+    unissued = secrets.token_hex(16)
+    assert_no_stream(client, unissued)
+    started = time.monotonic()
+    (project / "package-reload.pending").touch()
+    (project / "package-reload.pending").replace(project / "package-reload.request")
+    before = marker("package-reload-before.txt")
+    after = marker("package-reload-after.txt")
+    assert original_domain == before and before != after, (original_domain, before, after)
+    wait_for_editor(project, editor, "after package domain reload", game_view_marker=False)
+    restored = read_bridge_info(project)
+    assert restored.pid == editor.pid and restored.pid == original.pid, "Unity was restarted, not reloaded"
+    client = BridgeClient(restored.base_url, restored.token)
+    status = client.get_status()
+    assert status["editorState"] == "idle", status
+    assert status["hasActiveSession"] is True and status["sessionId"] == session_id, status
+    diagnostic = cli(project, "doctor", "--realtime-vision", expected="vision_not_ready", save="package-doctor-after-reload.json")
+    assert {item["state"] for item in diagnostic["requirements"]} == {"available"}, diagnostic
+    assert_no_stream(client, unissued)
+    client.post("session/end", {"requiredSessionId": session_id})
+    assert client.get_status()["hasActiveSession"] is False
+    write_json(project / "package-reload-report.json", {
+        "mode": "batch-edit-mode", "unityVersion": restored.unity_version, "unityPid": restored.pid,
+        "domainBefore": before, "domainAfter": after, "wallMs": (time.monotonic() - started) * 1000,
+        "bridgeRecovered": True, "sessionRestored": True, "sessionEnded": True,
+        "projectTokenRetained": original.token == restored.token,
+        "unissuedStreamRejectedBeforeAndAfter": True, "actualLiveStreamInvalidationVerified": False,
+    })
+    print("Edit Mode reload: new domain, same Editor, Bridge and tracked session recovered; no live stream asserted", flush=True)
 
 
 def run_visual(base, unity, width, height, *, watch=False, model=False, records=False, upm=None, locate_baseline=False):
@@ -883,7 +999,8 @@ class PointerForegroundUnavailable(AssertionError):
     """The integration could not start; do not count a foreground run as tested."""
 
 
-def run_pointer_input_probe(base, unity, *, rotate_camera, backend, input_mode, upm=None, focus_timeout=90):
+def run_pointer_input_probe(base, unity, *, rotate_camera, backend, input_mode, upm=None, focus_timeout=90,
+                            realtime=False, mac_launch_services=False, vision_python=None, benchmark_options=None):
     title = "camera" if rotate_camera else "world-object"
     deps = {"com.mk.unity-agent-bridge": f"file:{upm or BRIDGE}",
             "com.unity.modules.jsonserialize": "1.0.0", "com.unity.modules.physics": "1.0.0"}
@@ -902,18 +1019,64 @@ def run_pointer_input_probe(base, unity, *, rotate_camera, backend, input_mode, 
     shutil.copyfile(FIXTURES / "PreparePointerInput.cs", project / "Assets/Editor/PreparePointerInput.cs")
     if rotate_camera:
         (project / "rotate-camera.fixture").touch()
+    if realtime:
+        (project / "realtime-vision.fixture").touch()
+        if realtime == "action":
+            (project / "realtime-vision-action.fixture").touch()
+        if realtime in {"track", "guards", "occlusion", "watch", "benchmark", "reload"}:
+            (project / "realtime-vision-track.fixture").touch()
+        if realtime == "reload":
+            (project / "realtime-vision-reload.fixture").touch()
+        if realtime == "benchmark":
+            (project / "realtime-vision-benchmark.fixture").touch()
+        shutil.copyfile(FIXTURES / "RealtimeVisionTarget.cs", project / "Assets/RealtimeVisionTarget.cs")
+        shutil.copyfile(FIXTURES / "RealtimeVisionProbe.cs", project / "Assets/Editor/RealtimeVisionProbe.cs")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
+        capture = {"screenshot": {"enabled": True, "allowAgentRequest": True, "agentImageAccess": "allow"}}
+        if realtime in {"wire", "action", "track", "guards", "occlusion", "watch", "benchmark", "reload"}:
+            capture["realtime"] = {"enabled": True}
+        if realtime == "benchmark":
+            capture["screenshot"]["maxPerSession"] = benchmark_options["count"] + 5
         write_json(project / ".unity-agent/config.json", {"version": 1, "bridge": {"preferredPort": probe.getsockname()[1]},
-                   "capture": {"screenshot": {"enabled": True, "allowAgentRequest": True, "agentImageAccess": "allow"}}})
-    editor = subprocess.Popen([str(unity), "-projectPath", str(project), "-logFile", str(project / "editor.log"),
-                               "-executeMethod", "PreparePointerInput.Setup"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                   "capture": capture})
+    args = [str(unity), "-projectPath", str(project), "-logFile", str(project / "editor.log"),
+            "-executeMethod", "PreparePointerInput.Setup"]
+    launch = ["/usr/bin/open", "-n", "-W", "-a", str(unity.parents[2]), "--args", *args[1:]] \
+        if mac_launch_services else args
+    launch_started = time.monotonic()
+    editor = subprocess.Popen(launch, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         wait_for_editor(project, editor, title)
         if backend == "production":
             verify_pointer_refusal(project, "not_in_play_mode", evidence="production-refused-edit-mode.json")
         cli(project, "play", "--scene", "Assets/Scenes/PointerInput.unity", timeout=70)
+        if realtime == "action":
+            verify_realtime_action(project, title, focus_timeout=focus_timeout, worker_python=vision_python)
+            return
+        if realtime in {"track", "occlusion", "watch"}:
+            verify_realtime_tracking(project, title, focus_timeout=focus_timeout, worker_python=vision_python,
+                                     expect_loss=realtime == "occlusion", watch_live=realtime == "watch",
+                                     installed_worker=upm is not None)
+            return
+        if realtime == "guards":
+            verify_realtime_gesture_guards(project, title, focus_timeout=focus_timeout)
+            return
+        if realtime == "reload":
+            verify_realtime_reload(project, title, focus_timeout=focus_timeout)
+            return
+        if realtime == "benchmark":
+            from realtime_vision_benchmark import run_fixture
+            run_fixture(project, title, **benchmark_options, focus_timeout=focus_timeout, cli=cli,
+                        control_reply=pointer_control_reply, watch_capture=collect_live_watch,
+                        launch_started=launch_started)
+            return
+        if realtime == "wire":
+            verify_realtime_wire(project, title, focus_timeout=focus_timeout)
+            return
+        if realtime:
+            verify_realtime_capture(project, title, focus_timeout=focus_timeout)
+            return
         if backend == "production":
             first = cli(project, "snapshot")
             second = cli(project, "snapshot")
@@ -981,7 +1144,796 @@ def run_pointer_input_probe(base, unity, *, rotate_camera, backend, input_mode, 
                 "alternateView": alternate,
             })
     finally:
+        if mac_launch_services:
+            stop_launch_services_fixture(project, editor)
         terminate(editor)
+
+
+def stop_launch_services_fixture(project, launch_process):
+    # The open PID is not the Editor PID. Only signal an instance whose working directory
+    # matches the fresh project created by this invocation.
+    try:
+        info = json.loads((project / "Library/EditorInstance.json").read_text())
+        pid = info["process_id"]
+        if type(pid) is not int or pid <= 1:
+            return
+        cwd = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+                             capture_output=True, text=True, timeout=5, check=False)
+        if f"n{project.resolve()}" not in cwd.stdout.splitlines():
+            return
+        os.kill(pid, signal.SIGTERM)
+        launch_process.wait(timeout=15)
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        pass
+
+
+def verify_realtime_capture(project, title, *, focus_timeout):
+    def wait_for_focus(stage):
+        pointer_control(project, "focus")
+        end = time.monotonic() + focus_timeout
+        reported = False
+        while not (ready := cli(project, "game-view-gesture", "status")).get("ready"):
+            if not reported:
+                print(f"{title}: leave the fixture's Game tab focused for {stage} "
+                      f"({ready.get('reason')}; timeout {focus_timeout}s)", flush=True)
+                reported = True
+            if time.monotonic() >= end:
+                raise PointerForegroundUnavailable(f"{title}/{stage}: {ready.get('reason')} ({project})")
+            time.sleep(.3)
+
+    wait_for_focus("snapshot setup")
+    target = (640, 480) if title == "camera" else (480, 640)
+    layout_reply = pointer_control_reply(project, f"vision-layout-{target[0]}x{target[1]}", "pointer-resize.txt")
+    assert layout_reply == f"{target[0]}x{target[1]}", layout_reply
+    shots = []
+    for _ in range(5):
+        cli(project, "snapshot", metrics=shots)
+    write_json(project / "render-legacy-snapshot.json", shots)
+
+    def run_trial(mode):
+        result = project / "render-sampling.json"
+        result.unlink(missing_ok=True)
+        pending = project / "render-sampling.pending"
+        pending.write_text(mode)
+        pending.rename(project / "render-sampling.request")
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
+            if result.is_file():
+                value = json.loads(result.read_text())
+                write_json(project / f"render-{mode}.json", value)
+                assert not value.get("error"), value
+                return value
+            time.sleep(.05)
+        raise AssertionError(f"{title}: did not complete render trial ({mode})")
+
+    (project / "render-timing-ready.txt").write_text("ready")
+    wait_for_focus("continuous sampling (about 15 seconds)")
+    baseline = run_trial("baseline")
+    if baseline["focusMisses"]:
+        raise PointerForegroundUnavailable((title, "foreground changed during baseline", baseline["focusMisses"]))
+    reading = run_trial("async")
+    if reading["focusMisses"]:
+        raise PointerForegroundUnavailable((title, "foreground changed during capture", reading["focusMisses"],
+                                           reading["submitted"], len(reading["samples"])))
+    ticks = reading["clockHz"]
+    rows = reading["samples"]
+    assert len(rows) >= 2, (title, "no visual sequence", reading["submitted"], reading["errors"])
+    nearest = lambda values: sorted(values)[math.ceil(len(values) * .95) - 1]
+    stats = {
+        "effectiveFps": len(rows) / reading["elapsedSeconds"],
+        "activeSpanFps": (len(rows) - 1) * ticks / (rows[-1]["captured"] - rows[0]["captured"]),
+        "focusMisses": reading["focusMisses"],
+        "readbackP95Ms": nearest([(x["published"] - x["captured"]) / ticks * 1000 for x in rows]),
+        "frameP95Ms": nearest(reading["playerFrameMs"]),
+        "baselineFrameP95Ms": nearest(baseline["playerFrameMs"]),
+        "peakManagedBytes": reading["peakManagedBytes"],
+        "baselinePeakManagedBytes": baseline["peakManagedBytes"],
+        "peakUnityAllocatedBytes": reading["peakUnityAllocatedBytes"],
+        "baselinePeakUnityAllocatedBytes": baseline["peakUnityAllocatedBytes"],
+        "renderOffsetCounts": {},
+    }
+    for row in rows:
+        offset = (row["playerFrame"] - row["rendered"]) & 65535
+        stats["renderOffsetCounts"][str(offset)] = stats["renderOffsetCounts"].get(str(offset), 0) + 1
+    write_json(project / "render-metrics.json", stats)
+    print(f"{title}: {stats}", flush=True)
+    assert all(r["orientation"] and (r["layoutWidth"], r["layoutHeight"]) == target for r in rows), rows[:3]
+    assert all(b["rendered"] > a["rendered"] for a, b in zip(rows, rows[1:])), rows
+    assert set(stats["renderOffsetCounts"]) == {"0"}, stats
+    assert reading["errors"] == 0 and stats["effectiveFps"] >= 18 and stats["readbackP95Ms"] <= 85, stats
+    guards = run_trial("guards")
+    guard_keys = ("sameSizeSceneInvalidated", "sceneRecovered", "focusInvalidated", "focusRecovered",
+                  "pauseInvalidated", "pauseRecovered", "stallExpired", "stallRecovered", "stoppedFrameCleared")
+    assert all(guards[key] for key in guard_keys), (title, guards)
+    print(f"{title}: scene, focus, pause, stall and stop frame guards passed", flush=True)
+
+
+def verify_realtime_wire(project, title, *, focus_timeout):
+    from unityctl.client import BridgeClient, BridgeClientError, require_bridge_route
+    from unityctl.discovery import discover
+    from unityctl.realtime_vision import VisionStream
+
+    info = discover(project)
+    client = BridgeClient(info.base_url, info.token)
+    require_bridge_route(client, "realtime-vision-v1", "GET", "vision/v1/latest")
+
+    def rejected(action, code):
+        try:
+            action()
+        except BridgeClientError as exc:
+            assert exc.code == code, (exc.code, code)
+        else:
+            raise AssertionError(f"expected {code}")
+
+    reader = VisionStream(client)
+    rejected(lambda: reader.start("missing"), "vision_session_changed")
+    pointer_control(project, "focus")
+    end = time.monotonic() + focus_timeout
+    print(f"{title}: waiting for main Game View for binary stream", flush=True)
+    while not (ready := client.get("game-view-gesture/status")).get("ready"):
+        if time.monotonic() >= end:
+            raise PointerForegroundUnavailable((title, ready.get("reason")))
+        time.sleep(.2)
+
+    session = project / ".unity-agent" / "sessions" / "vision-wire"
+    session.mkdir(parents=True)
+    client.start_session(session.name, str(session))
+    count, last = 0, 0
+    data = []
+    try:
+        reader.start(session.name)
+        rejected(lambda: VisionStream(client).start(session.name), "vision_busy")
+        end = time.monotonic() + 6
+        while time.monotonic() < end and count < 30:
+            frame = reader.latest(after=last)
+            if frame is None:
+                time.sleep(.01)
+                continue
+            assert frame.id > last and frame.reference_width > 0
+            assert len(frame.rgba) == frame.width * frame.height * 4
+            # Validate the payload from the actual front pixel buffer, not a guessed header.
+            def channel(x, y, c):
+                return frame.rgba[4 * (int(y * frame.height) * frame.width + int(x * frame.width)) + c]
+            assert channel(.057, .062, 0) > 200 and channel(.93, .89, 2) > 200
+            last = frame.id
+            data.append({"frameId": last, "epoch": frame.epoch, "width": frame.width, "height": frame.height})
+            count += 1
+        assert count == 30, (title, count)
+        lease = reader.lease
+        reader.close()
+        reader.lease = lease
+        rejected(reader.latest, "vision_stream_closed")
+        reader.lease = None
+    finally:
+        try:
+            reader.close()
+        finally:
+            client.post("session/end", {"requiredSessionId": session.name})
+    write_json(project / "vision-wire.json", data)
+    print(f"{title}: 30 authenticated binary RGBA frames and wrong-session/closed stream rejections passed", flush=True)
+
+
+def verify_realtime_action(project, title, *, focus_timeout, worker_python):
+    from unityctl.client import BridgeClient
+    from unityctl.discovery import discover
+
+    info = discover(project)
+    client = BridgeClient(info.base_url, info.token)
+    template = project / "vision-test-cue.ppm"
+    # This is an independently declared visual template for the fixture.
+    colors = ((255, 0, 255), (0, 255, 0))
+    pattern = (1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0)
+    template.write_bytes(b"P6\n28 38\n255\n" + bytes(
+        channel for y in range(38) for x in range(28)
+        for channel in colors[pattern[(4 * y // 38) * 4 + 4 * x // 28]]
+    ))
+    profile = project / "vision-profile.json"
+    write_json(profile, {"roi": [.42, .70, .58, .87], "threshold": .75, "ambiguityMargin": .08,
+                         "start": [.41, .45], "end": [.73, .45], "durationMs": 300})
+    pointer_control(project, "focus")
+    deadline = time.monotonic() + focus_timeout
+    while not (ready := client.get("game-view-gesture/status")).get("ready"):
+        if time.monotonic() >= deadline:
+            raise PointerForegroundUnavailable((title, ready.get("reason")))
+        time.sleep(.25)
+    size = pointer_control_reply(project, "vision-layout-480x640", "pointer-resize.txt")
+    assert size == "480x640", size
+    session = project / ".unity-agent" / "sessions" / "vision-action"
+    session.mkdir(parents=True)
+    client.start_session(session.name, str(session))
+    events = project / "vision-worker.jsonl"
+    worker_env = {**os.environ, "PYTHONPATH": str(ROOT / "src" / "unityctl")}
+
+    def records():
+        data = events.read_text()
+        return [json.loads(line) for line in data.splitlines() if line.endswith("}")]
+
+    try:
+        with events.open("w") as output, (project / "vision-worker.log").open("w") as errors:
+            worker = subprocess.Popen([str(worker_python), "-m", "unityctl.realtime_vision_worker",
+                                       "--project", str(project), "--session-id", session.name,
+                                       "--profile", str(profile), "--template", str(template)],
+                                      env=worker_env, stdout=output, stderr=errors)
+            try:
+                end = time.monotonic() + 7
+                while time.monotonic() < end and worker.poll() is None:
+                    if any(x["event"] == "ready" for x in records()):
+                        break
+                    time.sleep(.02)
+                else:
+                    raise AssertionError(("worker not ready; cue not triggered", records()))
+                (project / "vision-cue.request").touch()
+                assert worker.wait(timeout=12) == 0, records()
+            finally:
+                terminate(worker)
+        emitted = records()
+        assert [step["event"] for step in emitted] == ["ready", "detected", "submitted", "gesture_result"], emitted
+        result = emitted[-1]["job"]
+        assert result["status"] == "succeeded" and result["result"]["released"], result
+        player = json.loads((project / "pointer-player.json").read_text())
+        assert player["down"] == 1 and player["up"] == 1 and player["moved"] >= 3, player
+        assert player["targetChange"] > .25 and not player["virtualPresent"] and not player["pressed"], player
+        vision = emitted[1]
+        clock = vision["clockHz"]
+        cue_tick = int((project / "vision-cue-tick.txt").read_text())
+        assert cue_tick <= player["firstDownTick"] <= player["firstMoveTick"] <= player["lastUpTick"], player
+        frame_to_input = (player["firstDownTick"] - vision["captureTick"]) * 1000 / clock
+        cue_to_input = (player["firstDownTick"] - cue_tick) * 1000 / clock
+        write_json(project / "vision-action-report.json", {"frameToConsumedMs": frame_to_input,
+                   "cueToConsumedMs": cue_to_input, "player": player, "detectedFrame": vision["frameId"]})
+        assert 0 <= frame_to_input <= 150 and 0 <= cue_to_input <= 200, (frame_to_input, cue_to_input)
+        print(f"{title}: OpenCV cue → true Input System drag → released; frame-to-player {frame_to_input:.1f} ms",
+              flush=True)
+    finally:
+        client.post("session/end", {"requiredSessionId": session.name})
+
+
+def read_jsonl(path):
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text().split("\n")[:-1]]
+
+
+def tracking_reversals(rows, truth, clock):
+    reversals = []
+    for segment_index, segment in enumerate(truth[1:], 1):
+        if (rows[-1]["tick"] - segment["tick"]) * 1000 / clock < 250:
+            continue  # Release happened before this segment's observation window ended.
+        end = truth[segment_index + 1]["tick"] if segment_index + 1 < len(truth) else rows[-1]["tick"]
+        actual = [(left, move) for left, move in zip(rows, rows[1:])
+                  if segment["tick"] <= move["tick"] <= end and move["state"] == "move"
+                  and move["delta"] * segment["sign"] > 1
+                  and (move["target"] - left["target"]) * segment["sign"] > .01]
+        # The first correct game response is timed; a second response confirms it was sustained.
+        assert len(actual) >= 2, (segment, actual)
+        response_ms = (actual[0][1]["tick"] - segment["tick"]) * 1000 / clock
+        confirm_ms = (actual[1][1]["tick"] - actual[0][1]["tick"]) * 1000 / clock
+        assert response_ms <= 200 and confirm_ms <= 150, (segment, response_ms, confirm_ms)
+        reversals.append({"segment": segment["segment"], "sign": segment["sign"],
+                          "responseMs": response_ms, "confirmationLagMs": confirm_ms})
+    assert len(reversals) >= 3 and {r["sign"] for r in reversals} == {-1, 1}, reversals
+    return reversals
+
+
+@contextmanager
+def collect_live_watch(project, session_id, enabled, *, report_path=True):
+    if not enabled:
+        yield None
+        return
+    from unityctl.watch import create_watch_server
+
+    server, url = create_watch_server(project, session_id=session_id, realtime=True)
+    reader_stop = threading.Event()
+    observed = {"frames": [], "reasons": [], "errors": []}
+    server_thread = threading.Thread(target=server.serve_forever)
+    server_thread.start()
+
+    def reader():
+        cursor = 0
+        while not reader_stop.is_set():
+            try:
+                with urlopen(url + f"live-frame?after={cursor}", timeout=1) as response:
+                    header = response.headers.get("X-Watch-Frame")
+                    if header is None:
+                        observed["reasons"].append(json.load(response)["code"])
+                    else:
+                        metadata = json.loads(header)
+                        rgba = response.read()
+                        width, height = metadata["width"], metadata["height"]
+                        assert 0 <= metadata["ageMs"] <= 250
+                        assert len(rgba) == 4 * width * height
+                        assert metadata["id"] > cursor
+                        prefix = "x-vision-"
+                        assert not any(key.lower().startswith(prefix) for key in response.headers)
+                        def channel(x, y, index):
+                            return rgba[4 * (int(y * height) * width + int(x * width)) + index]
+                        visible = sum(1 << i for i in range(16) if channel(.105 + i * .036, .062, 0) > 200)
+                        assert visible == metadata["playerFrame"] & 0xffff, (visible, metadata)
+                        assert channel(.057, .062, 0) > 200 and channel(.93, .89, 2) > 200
+                        observed["frames"].append(metadata)
+                        cursor = metadata["id"]
+            except (OSError, ValueError, AssertionError, KeyError) as error:
+                observed["errors"].append(repr(error))
+            reader_stop.wait(.11)
+
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    reader_thread.start()
+
+    def verify_preview_closed():
+        # Ask from zero after control ended so the cursor cannot hide a stale frame.
+        reader_stop.set()
+        reader_thread.join(timeout=2)
+        time.sleep(.11)
+        with urlopen(url + "live-frame?after=0", timeout=1) as reset:
+            if reset.headers.get("X-Watch-Frame") is not None:
+                observed["resetCursorAfterStop"] = "stale_frame_returned"
+                raise AssertionError("previous frame still available after stream stopped")
+            observed["resetCursorAfterStop"] = json.load(reset).get("code")
+
+    try:
+        try:
+            yield observed
+        except Exception:
+            if report_path:
+                try:
+                    verify_preview_closed()
+                except (OSError, ValueError, AssertionError) as error:
+                    observed["errors"].append(repr(error))
+            raise  # Preserve the original failure and retain independent preview evidence.
+        if report_path:
+            verify_preview_closed()
+        with urlopen(url + "state", timeout=1) as state:
+            observed["finalState"] = json.load(state)
+    finally:
+        reader_stop.set()
+        reader_thread.join(timeout=2)
+        server.shutdown()
+        server_thread.join()
+        server.server_close()
+        if report_path:
+            write_json(project / "vision-watch-report.json", observed)
+
+
+def verify_realtime_tracking(project, title, *, focus_timeout, worker_python, expect_loss=False,
+                             watch_live=False, installed_worker=False):
+    from unityctl.client import BridgeClient
+    from unityctl.discovery import discover
+
+    info = discover(project)
+    client = BridgeClient(info.base_url, info.token)
+    size = "640x480" if title == "camera" else "480x640"
+    assert pointer_control_reply(project, "vision-layout-" + size, "pointer-resize.txt") == size
+    deadline = time.monotonic() + focus_timeout
+    while not (ready := client.get("game-view-gesture/status")).get("ready"):
+        if time.monotonic() >= deadline:
+            raise PointerForegroundUnavailable((title, ready.get("reason")))
+        time.sleep(.25)
+
+    session = project / ".unity-agent" / "sessions" / "vision-track"
+    session.mkdir(parents=True)
+    template = project / "vision-track-cue.ppm"
+    colors = ((255, 0, 255), (0, 255, 0))
+    pattern = (1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0)
+    template.write_bytes(b"P6\n24 24\n255\n" + bytes(
+        channel for y in range(24) for x in range(24)
+        for channel in colors[pattern[(y // 6) * 4 + x // 6]]
+    ))
+    profile = project / "vision-track-profile.json"
+    write_json(profile, {"roi": [.15, .47, .85, .67], "threshold": .75,
+                         "ambiguityMargin": .08, "maxHoldMs": 2750})
+    events = project / "vision-track-worker.jsonl"
+    seed = secrets.randbelow(2**31)
+    write_json(project / "vision-track-run.json", {"seed": seed, "layout": size,
+               "controlledLoss": expect_loss, "expectedHoldMs": 2750,
+               "workerFromInstall": installed_worker})
+    # A package smoke must not accidentally load the repository module through PYTHONPATH.
+    worker_args = [str(worker_python), *(["-I"] if installed_worker else []), "-m", "unityctl.realtime_vision_worker"]
+    worker_env = dict(os.environ)
+    if installed_worker:
+        worker_env.pop("PYTHONPATH", None)
+    else:
+        worker_env["PYTHONPATH"] = str(ROOT / "src" / "unityctl")
+    errors_path = project / "vision-track-worker.log"
+    client.start_session(session.name, str(session))
+    try:
+        with collect_live_watch(project, session.name, watch_live) as viewed, events.open("w") as output, \
+                errors_path.open("w") as errors:
+            worker = subprocess.Popen([*worker_args,
+                                       "--project", str(project), "--session-id", session.name,
+                                       "--profile", str(profile), "--template", str(template), "--continuous",
+                                       *(["--record-evidence"] if watch_live else [])],
+                                      env=worker_env,
+                                      stdout=output, stderr=errors)
+            try:
+                end = time.monotonic() + 7
+                while time.monotonic() < end and worker.poll() is None:
+                    if any(x["event"] == "ready" for x in read_jsonl(events)):
+                        break
+                    time.sleep(.02)
+                else:
+                    pointer = client.get("game-view-gesture/status")
+                    raise AssertionError(("worker not ready; track not triggered", {
+                        "workerExit": worker.poll(), "pointerReady": pointer.get("ready"),
+                        "pointerReason": pointer.get("reason"), "events": read_jsonl(events),
+                        "workerStderr": errors_path.read_text()[-1200:],
+                    }))
+                (project / "render-sampling.request").write_text("passive")
+                time.sleep(.45)  # Let the newly focused fixture and initial readbacks settle before the cue.
+                pending = project / "vision-track.pending"
+                pending.write_text(str(seed))
+                pending.rename(project / "vision-track.request")
+                if expect_loss:
+                    deadline = time.monotonic() + 6
+                    while time.monotonic() < deadline and worker.poll() is None:
+                        if sum(row["event"] == "control_observation" for row in read_jsonl(events)) >= 6:
+                            (project / "vision-track-hide.request").touch()
+                            break
+                        time.sleep(.01)
+                    else:
+                        raise AssertionError(("hold never reached occlusion", read_jsonl(events)[-4:]))
+                assert worker.wait(timeout=12) == int(expect_loss), read_jsonl(events)[-8:]
+            finally:
+                terminate(worker)
+                (project / "render-sampling-finish.request").touch()
+                end = time.monotonic() + 1
+                while time.monotonic() < end and not (project / "render-sampling.json").is_file():
+                    time.sleep(.02)
+                if watch_live:
+                    time.sleep(.3)  # Prove the observer clears after worker closes its stream.
+        observations = [row for row in read_jsonl(events) if row["event"] == "control_observation"]
+        result = read_jsonl(events)[-1]
+        rows = [row for row in read_jsonl(project / "vision-player-input.jsonl") if row["virtualSource"]]
+        truth = read_jsonl(project / "vision-track-truth.jsonl")
+        assert result["event"] == "control_result" and result["control"]["deviceRemoved"], result
+        assert result["reason"] == ("vision_target_lost" if expect_loss else "duration_elapsed"), result
+        minimum = 5 if expect_loss else 30
+        assert result["control"]["releaseQueued"] and result["control"]["queued"] >= minimum, result
+        assert observations[0]["command"] == "begin" and len(observations) >= minimum, observations[:2]
+        assert rows[0]["state"] == "down" and rows[-1]["state"] == "up", rows
+        assert all(x["state"] == "move" for x in rows[1:-1]), rows
+        clock = observations[0]["clockHz"]
+        first = (rows[0]["tick"] - observations[0]["captureTick"]) * 1000 / clock
+        cue = (rows[0]["tick"] - truth[0]["tick"]) * 1000 / clock
+        assert 0 <= first <= 150 and 0 <= cue <= 200, (first, cue)
+        if expect_loss:
+            assert_no_virtual_pointer(project)
+            # Restore visibility and make sure the former controller cannot re-press the pointer.
+            write_json(project / "vision-track-occlusion-truth.json", truth)
+            pending = project / "vision-track.pending"
+            pending.write_text(str(seed))
+            pending.rename(project / "vision-track.request")
+            time.sleep(.30)
+            assert not (project / "vision-track.request").exists()
+            assert [row for row in read_jsonl(project / "vision-player-input.jsonl") if row["virtualSource"]] == rows
+            assert_no_virtual_pointer(project)
+            write_json(project / "vision-occlusion-report.json", {"seed": seed, "terminal": result,
+                       "playerMoves": len(rows) - 2, "releaseConsumed": True, "noRePressAfterReveal": True})
+            print(f"{title}: target hidden → true player release → no re-press after reveal", flush=True)
+            return
+        reversals = tracking_reversals(rows, truth, clock)
+        assert_no_virtual_pointer(project)
+        if watch_live:
+            assert not viewed["errors"] and len(viewed["frames"]) >= 12, viewed
+            observed_keys = {(row["epoch"], row["frameId"]) for row in observations}
+            assert any((frame["epoch"], frame["id"]) in observed_keys for frame in viewed["frames"]), viewed
+            actions = [frame["action"] for frame in viewed["frames"] if "action" in frame]
+            assert len(actions) >= 8 and all((a["epoch"], a["frameId"]) in observed_keys for a in actions), viewed
+            assert viewed["resetCursorAfterStop"] == "vision_preview_unavailable", viewed
+            final = viewed["finalState"]
+            assert final["sessionId"] == session.name and final["visionEvidence"][-1]["deviceRemoved"], final
+        write_json(project / "vision-track-report.json", {"seed": seed, "frameToConsumedMs": first,
+                   "cueToConsumedMs": cue, "reversals": reversals, "queued": result["control"]["queued"],
+                   "playerMoves": len(rows) - 2, "releaseConsumed": True, "deviceCountAfterRelease": 0})
+        print(f"{title}: true changes in movement direction {len(reversals)}; frame-to-player {first:.1f} ms",
+              flush=True)
+    finally:
+        client.post("session/end", {"requiredSessionId": session.name})
+
+
+def verify_realtime_gesture_guards(project, title, *, focus_timeout):
+    from unityctl.client import BridgeClient, BridgeClientError
+    from unityctl.discovery import discover
+    from unityctl.realtime_vision import VisionStream
+
+    info = discover(project)
+    client = BridgeClient(info.base_url, info.token)
+    size = "640x480" if title == "camera" else "480x640"
+    assert pointer_control_reply(project, "vision-layout-" + size, "pointer-resize.txt") == size
+    deadline = time.monotonic() + focus_timeout
+    while not (ready := client.get("game-view-gesture/status")).get("ready"):
+        if time.monotonic() >= deadline:
+            raise PointerForegroundUnavailable((title, ready.get("reason")))
+        time.sleep(.25)
+    session = project / ".unity-agent" / "sessions" / "vision-guards"
+    session.mkdir(parents=True)
+    client.start_session(session.name, str(session))
+    results = []
+    play_stopped = False
+
+    def rejected(code, callback):
+        try:
+            callback()
+        except BridgeClientError as exc:
+            assert exc.code == code, (exc.code, code)
+        else:
+            raise AssertionError(("expected rejection", code))
+
+    def entries():
+        return [row for row in read_jsonl(project / "vision-player-input.jsonl") if row["virtualSource"]]
+
+    def next_frame(stream, after=0):
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            frame = stream.latest(after=after, for_control=True)
+            if frame is not None:
+                return frame
+            time.sleep(.01)
+        raise AssertionError(("no fresh frame", after))
+
+    def current_player():
+        end = time.monotonic() + 1
+        while time.monotonic() < end:
+            try:
+                return json.loads((project / "pointer-player.json").read_text())
+            except (OSError, ValueError):
+                time.sleep(.01)
+        raise AssertionError("missing player input probe")
+
+    def wait_down(count):
+        deadline = time.monotonic() + .25
+        while time.monotonic() < deadline:
+            new = entries()[count:]
+            if new:
+                assert [row["state"] for row in new] == ["down"], new
+                return
+            time.sleep(.005)
+        raise AssertionError(("player did not consume the first press", entries()[count:]))
+
+    def begin(stream, frame):
+        return stream.control("begin", frame=frame, point=(.50, .50))["controlId"]
+
+    def wait_ended(stream, control_id):
+        end = time.monotonic() + 2
+        while time.monotonic() < end:
+            row = stream.control("status", control_id=control_id)
+            if row["state"] == "ended":
+                assert row["deviceRemoved"], row
+                return row
+            time.sleep(.025)
+        raise AssertionError(("control did not end", control_id))
+
+    try:
+        stream = VisionStream(client)
+        stream.start(session.name)
+        try:
+            frame = next_frame(stream)
+            before = len(entries())
+            time.sleep(.15)
+            rejected("vision_frame_stale", lambda: begin(stream, frame))
+            rejected("vision_stream_closed", lambda: stream.post("control", {
+                "command": "begin", "streamId": "0" * 32, "frameRef": frame.frame_ref,
+                "backend": "input-system", "x": .5, "y": .5}))
+            assert len(entries()) == before
+            assert_no_virtual_pointer(project)
+            results.append({"case": "expired_and_foreign_before_begin", "expected": "no player input"})
+
+            for case, expected in (
+                ("replay_and_parallel", "gesture_cancelled"),
+                ("no_more_observations", "vision_control_observation_timeout"),
+                ("stall", "gesture_frame_stalled"),
+                ("blur", "game_view_not_focused"),
+                ("same_size_scene_change", "gesture_context_changed"),
+                ("device_preempted", "pointer_device_changed"),
+                ("explicit_cancel", "gesture_cancelled"),
+                ("stream_disconnect", "vision_control_observation_timeout"),
+            ):
+                frame = next_frame(stream, frame.id)
+                before = len(entries())
+                control_id = begin(stream, frame)
+                wait_down(before)
+                # Every fault happens after an observed real press and with no pending move.
+                if case == "replay_and_parallel":
+                    rejected("vision_frame_stale", lambda: stream.control("update", control_id=control_id,
+                                                                          frame=frame, point=(.8, .5)))
+                    rejected("interaction_busy", lambda: begin(stream, frame))
+                    rejected("vision_control_closed", lambda: stream.control("cancel", control_id="0" * 32))
+                    static = {
+                        "backend": "input-system", "referenceWidth": frame.reference_width,
+                        "referenceHeight": frame.reference_height, "frameToken": "0" * 32,
+                        "points": [{"atMs": 0, "x": 12, "y": 12}, {"atMs": 200, "x": 70, "y": 12}],
+                    }
+                    rejected("interaction_busy", lambda: client.post("game-view-gesture/start", static))
+                    stream.control("cancel", control_id=control_id)
+                if case == "stall":
+                    assert pointer_control_reply(project, "vision-stall", "pointer-stall.txt") == "stalled"
+                if case == "blur":
+                    assert "focused=PointerProbeOtherWindow" in pointer_control_reply(project, "blur", "pointer-focus.txt")
+                if case == "same_size_scene_change":
+                    old_size = (frame.reference_width, frame.reference_height)
+                    changed = pointer_control_reply(project, "change-scene", "pointer-scene-change.txt")
+                    assert len(set(changed.split(","))) == 2, changed
+                    after_player = current_player()
+                    assert (after_player["width"], after_player["height"]) == old_size, after_player
+                if case == "explicit_cancel":
+                    stream.control("cancel", control_id=control_id)
+                if case == "device_preempted":
+                    assert pointer_control_reply(project, "vision-preempt", "pointer-preempt.txt") == "vision-preempt"
+                if case == "stream_disconnect":
+                    stream.connection.close()  # No stop/cancel: verify the Unity wall-clock watchdog.
+                    time.sleep(.23)
+                done = wait_ended(stream, control_id)
+                assert done["reason"] == expected and not done["releaseQueued"], (case, done)
+                if case == "device_preempted":
+                    assert pointer_control_reply(project, "vision-clear-preempt", "pointer-preempt.txt") == "vision-clear-preempt"
+                assert_no_virtual_pointer(project)
+                after = current_player()
+                assert not after["pressed"] and not after["virtualPresent"], (case, after)
+                assert [row["state"] for row in entries()[before:]] == ["down"], (case, entries()[before:])
+                rejected("vision_control_closed", lambda: stream.control("update", control_id=control_id,
+                                                                          frame=frame, point=(.8, .5)))
+                results.append({"case": case, "status": done, "deviceCountAfterAbort": 0})
+                if case == "blur":
+                    pointer_control_reply(project, "focus", "pointer-focus.txt")
+
+            frame = next_frame(stream, frame.id)
+            before = len(entries())
+            control_id = begin(stream, frame)
+            wait_down(before)
+            cli(project, "stop")
+            play_stopped = True
+            assert_no_virtual_pointer(project)
+            assert all(row["state"] != "move" for row in entries()[before:])
+            results.append({"case": "exit_play_mode", "deviceCountAfterAbort": 0})
+        finally:
+            try:
+                stream.close()
+            except BridgeClientError as exc:
+                if exc.code != "vision_stream_closed":
+                    raise
+    finally:
+        write_json(project / "vision-guards-report.json", results)
+        try:
+            client.post("session/end", {"requiredSessionId": session.name})
+        except BridgeClientError as exc:
+            if not play_stopped or exc.code != "session_changed":
+                raise
+    print(f"{title}: {len(results)} real-player safety checks passed", flush=True)
+
+
+def maintain_fixture_hold_until_reload(stream, control_id, frame_id, point, before, *, seconds=1.25):
+    """Keep the test press still from fresh frames until the teardown callback starts."""
+    from unityctl.client import BridgeClientError
+
+    until = time.monotonic() + seconds
+    updates, reason = 0, "window_elapsed"
+    while time.monotonic() < until:
+        if before.is_file():
+            reason = "reload_callback"
+            break
+        try:
+            frame = stream.latest(after=frame_id, for_control=True)
+            if before.is_file():
+                reason = "reload_callback"
+                break
+            if frame is None:
+                time.sleep(.006)
+                continue
+            if time.monotonic() >= until:
+                break  # A slow response may arrive after the test window; don't renew the hold.
+            frame_id = frame.id
+            reply = stream.control("update", control_id=control_id, frame=frame, point=point)
+            if reply.get("state") != "active":
+                reason = reply.get("reason") or "control_ended"
+                break
+            updates += 1
+        except BridgeClientError as exc:
+            if exc.code == "vision_frame_stale":
+                continue
+            reason = exc.code
+            break  # Do not retry control after losing the stream, backend or focus.
+    return {"updates": updates, "stoppedBy": reason}
+
+
+def verify_realtime_reload(project, title, *, focus_timeout):
+    from unityctl.client import BridgeClient, BridgeClientError
+    from unityctl.discovery import DiscoveryError, discover
+    from unityctl.realtime_vision import VisionStream
+
+    info = discover(project)
+    client = BridgeClient(info.base_url, info.token)
+    assert pointer_control_reply(project, "vision-layout-480x640", "pointer-resize.txt") == "480x640"
+    until = time.monotonic() + focus_timeout
+    while not (ready := client.get("game-view-gesture/status")).get("ready"):
+        if time.monotonic() >= until:
+            raise PointerForegroundUnavailable((title, ready.get("reason")))
+        time.sleep(.25)
+    session = project / ".unity-agent" / "sessions" / "vision-reload"
+    session.mkdir(parents=True)
+    client.start_session(session.name, str(session))
+    old = VisionStream(client)
+    current = client
+    try:
+        old.start(session.name)
+        until = time.monotonic() + 3
+        frame = None
+        while frame is None and time.monotonic() < until:
+            frame = old.latest(for_control=True)
+            if frame is None:
+                time.sleep(.01)
+        assert frame is not None
+        before_player = read_jsonl(project / "vision-player-input.jsonl")
+        point = (.5, .5)
+        lease = old.control("begin", frame=frame, point=point)
+        until = time.monotonic() + .4
+        while time.monotonic() < until:
+            fresh = read_jsonl(project / "vision-player-input.jsonl")[len(before_player):]
+            if any(row["virtualSource"] and row["state"] == "down" for row in fresh):
+                break
+            time.sleep(.004)
+        else:
+            raise AssertionError("fixture never consumed the held pointer before reload")
+        before_marker = project / "vision-reload-before.txt"
+        after_marker = project / "vision-reload-after.txt"
+        pointer_control(project, "vision-script-reload")
+        hold = maintain_fixture_hold_until_reload(old, lease["controlId"], frame.id, point, before_marker)
+        write_json(project / "vision-reload-hold.json", hold)
+        if hold["stoppedBy"] == "window_elapsed" and not before_marker.is_file():
+            # If the user preference defers reload, don't keep a press active while collecting diagnostics.
+            try:
+                old.control("cancel", control_id=lease["controlId"])
+            except BridgeClientError:
+                pass  # Existing focus/freshness and ownership guards must still clean up independently.
+        until = time.monotonic() + 35
+        while time.monotonic() < until and (not after_marker.is_file() or not after_marker.read_text()):
+            time.sleep(.05)
+        assert after_marker.is_file(), "script reload not observed"
+        previous, held_at_reload = before_marker.read_text().split(",")
+        latest = after_marker.read_text()
+        assert previous != latest, (previous, latest)
+        until = time.monotonic() + 20
+        while time.monotonic() < until:
+            try:
+                restored = discover(project)
+                current = BridgeClient(restored.base_url, restored.token, timeout_seconds=1)
+                current.get_status()
+                break
+            except (DiscoveryError, BridgeClientError):
+                time.sleep(.15)
+        else:
+            raise AssertionError("Bridge did not recover after script reload")
+        assert_no_virtual_pointer(project)
+        replacement = VisionStream(current)
+        replacement.lease = old.lease
+        try:
+            for operation in (replacement.latest,
+                              lambda: replacement.control("begin", frame=frame, point=(.75, .5))):
+                try:
+                    operation()
+                except BridgeClientError as rejected:
+                    assert rejected.code == "vision_stream_closed", rejected.code
+                else:
+                    raise AssertionError("pre-reload frame or stream survived script reload")
+        finally:
+            replacement.connection.close()
+        remaining = read_jsonl(project / "vision-player-input.jsonl")[len(before_player):]
+        assert sum(r["virtualSource"] and r["state"] == "down" for r in remaining) == 1
+        assert not any(r["virtualSource"] and r["state"] == "move" for r in remaining)
+        removal = project / "vision-reload-removal.txt"
+        witness = removal.read_text().split(",") if removal.is_file() else None
+        held_removed_by_reload = witness == [previous, "True", "True", "True"]
+        write_json(project / "vision-reload-report.json",
+                   {"previousDomain": previous, "newDomain": latest, "heldAtFixtureCallback": int(held_at_reload),
+                    "devicesAfterReload": 0, "preReloadReadAndInputRejected": True,
+                    "heldAtReloadVerified": held_removed_by_reload, "removalWitness": witness})
+        assert held_removed_by_reload, ("no held-pointer removal on the Bridge reload path", witness)
+        print(f"{title}: real hold before script reload, zero residual devices and old commands rejected", flush=True)
+    finally:
+        old.connection.close()
+        try:
+            current.post("session/end", {"requiredSessionId": session.name})
+        except BridgeClientError as exc:
+            if exc.code != "session_changed":
+                raise
 
 
 def verify_player_gesture(project, title, *, focus_timeout):
@@ -1647,9 +2599,16 @@ def run_state_routes(base, unity, kind, upm=None, *, compare_agent=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("utf", "visual", "watch", "records", "delivery", "model", "locate-baseline", "ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "indexed-viewport", "indexed-viewport-baseline", "state-routes", "agent-speed", "pointer-input-probe", "all"))
+    realtime_groups = {"realtime-vision-p0", "realtime-vision-wire", "realtime-vision-p1",
+                       "realtime-vision-p2", "realtime-vision-guards", "realtime-vision-occlusion",
+                       "realtime-vision-watch", "realtime-vision-benchmark", "realtime-vision-reload"}
+    parser.add_argument("suite", choices=("utf", "visual", "watch", "records", "delivery", "realtime-vision-package-doctor", "model", "locate-baseline", "ui-index", "indexed-click", "indexed-legacy", "indexed-perf", "indexed-scale", "indexed-viewport", "indexed-viewport-baseline", "state-routes", "agent-speed", "pointer-input-probe", "all", *sorted(realtime_groups)))
     parser.add_argument("--allow-model-requests", action="store_true", help="仅用于 model，确认允许发送演示画面")
     parser.add_argument("--upm", type=Path, help="本地 UPM .tgz，供分发、索引和条件路由实测使用")
+    parser.add_argument("--expect-realtime-bridge", choices=("available", "missing"),
+                        help="分发验收：要求实际加载的 Bridge 提供或不提供实时端点")
+    parser.add_argument("--verify-domain-reload", action="store_true",
+                        help="在无界面 package-doctor 夹具内验证真实 Edit Mode 域重载与 Bridge 恢复")
     parser.add_argument("--unity", type=Path, default=os.environ.get("UNITY_BIN"))
     parser.add_argument("--output", type=Path, default=ROOT / ".tmp" / "unity-smoke")
     parser.add_argument("--pointer-backend", choices=("queue", "window", "mac-targeted", "input-system", "production"), default="window",
@@ -1657,7 +2616,42 @@ def main():
     parser.add_argument("--pointer-input-mode", choices=("legacy", "input-system", "both"), default="legacy")
     parser.add_argument("--pointer-focus-timeout", type=int, default=90,
                         help="正式手势验收等待其专用 Game 页切到前台的秒数（5–600）")
+    parser.add_argument("--pointer-macos-launch-services", action="store_true",
+                        help="在 macOS 通过桌面 Launch Services 启动自有 Game View 夹具")
+    parser.add_argument("--vision-python", type=Path, help="实时控制测试使用已单独安装 OpenCV 的 Python")
+    parser.add_argument("--benchmark-trials", type=int, default=50, help="每个夹具每组采集的窗口数；验收至少 50")
+    parser.add_argument("--benchmark-offset", type=int, default=0, help="确定性种子偏移，供不重叠的部分试验")
+    parser.add_argument("--benchmark-fixture", choices=("both", "camera", "world-object"), default="both",
+                        help="排障时仅采集一个夹具；单夹具报告不能通过正式验收")
     args = parser.parse_args()
+    if args.suite == "realtime-vision-package-doctor":
+        if not args.expect_realtime_bridge or not args.upm or args.upm.suffix != ".tgz" or not args.upm.is_file():
+            parser.error("package doctor requires --expect-realtime-bridge and a local --upm .tgz")
+    elif args.expect_realtime_bridge:
+        parser.error("--expect-realtime-bridge only applies to realtime-vision-package-doctor")
+    if args.verify_domain_reload and (args.suite != "realtime-vision-package-doctor" or
+                                      args.expect_realtime_bridge != "available"):
+        parser.error("--verify-domain-reload requires realtime-vision-package-doctor with available routes")
+    if args.benchmark_fixture != "both" and args.suite != "realtime-vision-benchmark":
+        parser.error("--benchmark-fixture only applies to realtime-vision-benchmark")
+    if args.suite == "realtime-vision-benchmark":
+        if not 1 <= args.benchmark_trials <= 200 or not 0 <= args.benchmark_offset <= 4096 - args.benchmark_trials:
+            parser.error("benchmark trials must be 1–200 and within the fixed 4096-seed sequence")
+        try:
+            import cv2  # noqa: F401 - require the current isolated Python to include the detector
+        except ImportError:
+            parser.error("run the benchmark with the isolated OpenCV Python and PYTHONPATH=src/unityctl")
+    if args.suite in {"realtime-vision-p1", "realtime-vision-p2", "realtime-vision-occlusion", "realtime-vision-watch"} and (
+        args.vision_python is None or not args.vision_python.is_file()
+    ):
+        parser.error(f"{args.suite} requires --vision-python in an isolated OpenCV environment")
+    if args.suite in {"realtime-vision-p2", "realtime-vision-occlusion", "realtime-vision-watch"} and args.upm:
+        if args.upm.suffix != ".tgz" or not args.upm.is_file():
+            parser.error("packaged realtime smoke requires --upm pointing to a local .tgz")
+    if args.pointer_macos_launch_services and (
+        sys.platform != "darwin" or args.suite not in realtime_groups | {"pointer-input-probe"}
+    ):
+        parser.error("--pointer-macos-launch-services requires a macOS pointer fixture")
     if not 5 <= args.pointer_focus_timeout <= 600:
         parser.error("--pointer-focus-timeout must be between 5 and 600")
     if not __debug__:
@@ -1722,6 +2716,72 @@ def main():
         for fixture in ("event", "popup"):
             run_state_routes(work, unity.resolve(), fixture, args.upm.resolve() if args.upm else None,
                              compare_agent=args.suite == "agent-speed")
+    if args.suite == "realtime-vision-p1":
+        run_pointer_input_probe(work, unity.resolve(), rotate_camera=False,
+                                backend="production", input_mode="both", focus_timeout=args.pointer_focus_timeout,
+                                realtime="action", mac_launch_services=args.pointer_macos_launch_services,
+                                vision_python=args.vision_python.absolute())
+    if args.suite in {"realtime-vision-p2", "realtime-vision-occlusion", "realtime-vision-watch"}:
+        mode = {"realtime-vision-p2": "track", "realtime-vision-occlusion": "occlusion",
+                "realtime-vision-watch": "watch"}[args.suite]
+        layouts = ((False, "input-system"), (True, "both")) if mode != "occlusion" else ((False, "both"),)
+        outcomes = []
+        for rotate_camera, input_mode in layouts:
+            try:
+                run_pointer_input_probe(work, unity.resolve(), rotate_camera=rotate_camera,
+                                        backend="production", input_mode=input_mode,
+                                        upm=args.upm.resolve() if args.upm else None,
+                                        focus_timeout=args.pointer_focus_timeout,
+                                        realtime=mode,
+                                        mac_launch_services=args.pointer_macos_launch_services,
+                                        vision_python=args.vision_python.absolute())
+            except (AssertionError, RuntimeError) as failure:
+                outcomes.append(("camera" if rotate_camera else "world-object", str(failure)))
+        assert not outcomes, outcomes
+    if args.suite == "realtime-vision-guards":
+        run_pointer_input_probe(work, unity.resolve(), rotate_camera=False,
+                                backend="production", input_mode="both",
+                                focus_timeout=args.pointer_focus_timeout, realtime="guards",
+                                mac_launch_services=args.pointer_macos_launch_services)
+    if args.suite == "realtime-vision-reload":
+        run_pointer_input_probe(work, unity.resolve(), rotate_camera=False,
+                                backend="production", input_mode="input-system",
+                                focus_timeout=args.pointer_focus_timeout, realtime="reload",
+                                mac_launch_services=args.pointer_macos_launch_services)
+    if args.suite == "realtime-vision-benchmark":
+        outcomes = []
+        fixtures = {"world-object": (False, "input-system"), "camera": (True, "both")}
+        selected = tuple(fixtures) if args.benchmark_fixture == "both" else (args.benchmark_fixture,)
+        for fixture in selected:
+            rotate_camera, input_mode = fixtures[fixture]
+            try:
+                run_pointer_input_probe(work, unity.resolve(), rotate_camera=rotate_camera,
+                                        backend="production", input_mode=input_mode, upm=args.upm,
+                                        focus_timeout=args.pointer_focus_timeout, realtime="benchmark",
+                                        mac_launch_services=args.pointer_macos_launch_services,
+                                        benchmark_options={"count": args.benchmark_trials, "offset": args.benchmark_offset})
+            except (AssertionError, RuntimeError, OSError) as exc:
+                outcomes.append(str(exc))
+        runs = [row for fixture in selected
+                for row in read_jsonl(work / fixture / "vision-benchmark-trials.jsonl")]
+        versions = [json.loads(path.read_text())["unityVersion"]
+                    for path in work.glob("*/vision-benchmark-environment.json")]
+        evidence = work / "vision-benchmark-evidence.json"
+        write_json(evidence, {"schemaVersion": 1, "unityVersion": versions[0] if versions and len(set(versions)) == 1 else None,
+                              "foregroundOnRealGameView": not outcomes and bool(runs),
+                              "collectionScope": args.benchmark_fixture,
+                              "machine": os.uname().machine if hasattr(os, "uname") else sys.platform,
+                              "errors": outcomes, "trials": runs})
+        command = [sys.executable, str(ROOT / "scripts/report-realtime-vision-benchmark.py"), str(evidence), "--raw-diagnostics",
+                   "--output", str(work / "vision-benchmark-summary.json")]
+        result = subprocess.run(command, check=False)
+        assert result.returncode == 0 and not outcomes, (outcomes, evidence)
+    if args.suite in {"realtime-vision-p0", "realtime-vision-wire"}:
+        for rotate_camera in (False, True):
+            run_pointer_input_probe(work, unity.resolve(), rotate_camera=rotate_camera,
+                                    backend="production", input_mode="both", focus_timeout=args.pointer_focus_timeout,
+                                    realtime="wire" if args.suite == "realtime-vision-wire" else "capture",
+                                    mac_launch_services=args.pointer_macos_launch_services)
     if args.suite == "pointer-input-probe":
         if args.pointer_backend in ("input-system", "production") and args.pointer_input_mode == "legacy":
             parser.error("input-system backend requires --pointer-input-mode input-system or both")
@@ -1731,7 +2791,8 @@ def main():
                 run_pointer_input_probe(work, unity.resolve(), rotate_camera=rotate_camera,
                                         backend=args.pointer_backend, input_mode=args.pointer_input_mode,
                                         upm=args.upm.resolve() if args.upm else None,
-                                        focus_timeout=args.pointer_focus_timeout)
+                                        focus_timeout=args.pointer_focus_timeout,
+                                        mac_launch_services=args.pointer_macos_launch_services)
             except PointerForegroundUnavailable as exc:
                 unfocused.append(exc.args[0])
         if unfocused:
@@ -1740,6 +2801,9 @@ def main():
         verify_run_index(work, unity.resolve())
     if args.suite == "delivery":
         verify_run_index(work, unity.resolve(), args.upm.resolve())
+    if args.suite == "realtime-vision-package-doctor":
+        verify_realtime_package_doctor(work, unity.resolve(), args.upm.resolve(), args.expect_realtime_bridge,
+                                       reload=args.verify_domain_reload)
     if args.suite == "model":
         run_visual(work / "model", unity.resolve(), 1280, 720, model=True)
 

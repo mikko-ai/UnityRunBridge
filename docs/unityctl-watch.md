@@ -57,6 +57,10 @@ unityctl agent-run finish --session-id "$SID"
 
 历史 Agent 会话同样支持 `unityctl runs list --kind agent` 和 `unityctl runs show agent:ID`。
 
+## 动态画面的连续预览（可选）
+
+若正在运行已授权的 [实时视觉控制](unityctl-realtime-vision.md)，使用 `unityctl watch --session-id ID --realtime`，或用 `vision run --watch` 一起启动。停流或画面过期会清空实时区，不会继续显示上次画面。落点只与相同帧关联，输入排队不表示游戏已响应。只读预览与历史步骤 PNG 分开，本身不启动新采样或模型，也不能派发操作。
+
 ## 条件路由的监看与回放
 
 `scenario run-routes` 自动记录 Watch 事件。除步骤外，还会显示规则、候选及其判定、已选分支、只读事实状态和点击前复核。拒绝分支时不会伪造点击记录；如果因证据不可用而停止，会提示“未核实”。查看旧运行可使用 `unityctl watch --session-id <id>` 或 `unityctl runs show scenario:<id>`。规则和复核记录不包含探针原值。

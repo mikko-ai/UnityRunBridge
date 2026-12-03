@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>UnityRunBridge · 实时监看</title>
   <link rel="stylesheet" href="watch.css">
+  <script defer src="watch-live.js"></script>
   <script defer src="watch.js"></script>
 </head>
 <body>
@@ -24,9 +25,24 @@
     </div>
   </header>
   <main class="workspace">
+    <section class="panel live-panel" id="live-preview" aria-labelledby="live-title" hidden>
+      <div class="panel-head"><h2 id="live-title">Game View 实时预览</h2><span class="pill" id="live-status" role="status">等待实时画面</span></div>
+      <div class="live-content">
+        <div class="stage live-stage">
+          <p class="muted" id="live-placeholder">等待本会话提供新画面</p>
+          <canvas id="live-canvas" aria-hidden="true" hidden></canvas>
+        </div>
+        <div>
+          <p class="caption muted" id="live-clock">当前没有画面</p>
+          <p class="caption" id="live-delivery">尚无派发记录</p>
+          <ol class="live-actions" id="live-actions" aria-label="最近观察到的输入"></ol>
+        </div>
+      </div>
+      <p class="caption muted">这是只读预览，不录像。切走 Unity 主 Game 标签会停止控制；下方的步骤证据和回放独立保留。</p>
+    </section>
     <section class="panel" aria-labelledby="screen-title">
       <div class="panel-head">
-        <h2 id="screen-title" tabindex="-1">Game View</h2>
+        <h2 id="screen-title" tabindex="-1">Game View 步骤证据</h2>
         <button id="follow" type="button" hidden>返回最新画面</button>
       </div>
       <div class="stage">
@@ -65,6 +81,11 @@
       <p id="routing-facts" class="caption muted"></p>
       <ol id="steps" class="steps"></ol>
       <p id="timeline-empty" class="empty muted">启动 <code>agent-run</code> 或带 <code>--observe</code> 的 Scenario 后，步骤会自动显示。</p>
+    </section>
+    <section class="panel live-panel" id="vision-record" aria-labelledby="vision-record-title" hidden>
+      <div class="panel-head"><h2 id="vision-record-title">历史 · 连续视觉动作证据</h2></div>
+      <p class="caption muted">仅保留本会话最近的记录点，不是实时画面，也不是录像。游戏响应需独立验证。</p>
+      <ol class="live-actions" id="vision-record-actions"></ol>
     </section>
   </main>
   <footer class="muted">截图和步骤留在本机。点击有截图的步骤可回看失败现场或点击落点。</footer>

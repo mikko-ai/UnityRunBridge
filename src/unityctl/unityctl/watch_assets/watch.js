@@ -5,6 +5,7 @@ const labels = {
   running: "运行中", passed: "已通过", failed: "失败", skipped: "已跳过",
   interrupted: "已中断", unverified: "未断言", waiting: "等待任务", unknown: "状态未知",
   missing: "找不到会话", "not-recorded": "本次运行没有监看记录",
+  "vision-session": "独立视觉会话",
 };
 const editorState = {
   idle: "空闲", compiling: "编译中", updating: "更新中", enteringPlay: "进入 Play Mode",
@@ -352,6 +353,8 @@ function watchUnreachable() {
 }
 
 function receive(state) {
+  globalThis.realtimeWatch?.setEnabled(state.livePreviewEnabled === true);
+  globalThis.realtimeWatch?.setEvidence(state.visionEvidence);
   const fixed = state.scope === "session";
   writeText(get("editor"), state.editor.online ? `Bridge 在线 · ${editorState[state.editor.state] || "状态未知"}` : "Bridge 离线");
   writeText(get("session-scope"), fixed ? `本次会话：${state.sessionId}`
@@ -424,7 +427,7 @@ function updateTimeline(state) {
       .map(([id, verdict]) => `${id}：${({true: "满足", false: "排除", unknown: "未知"})[verdict] || "未知"}`).join("、");
     writeText(get("routing-facts"), factList
       ? `候选：${candidates}。事实：${factList} · Bridge 只读探针 · ${snapshot.readMs} ms（值不落盘）` : "");
-    writeText(get("run-name"), start?.name || "尚无监看会话");
+    writeText(get("run-name"), start?.name || (state.livePreviewEnabled ? state.sessionId : "尚无监看会话"));
     writeText(get("step-count"), start ? Number.isInteger(total) ? `${stepRows.length} / ${total}` : `${stepRows.length} 步` : "");
     updateRows();
     renderFrame();

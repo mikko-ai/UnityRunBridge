@@ -27,6 +27,13 @@ h2 { font-size: 1.1rem; }
 .workspace { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 18px; align-items: start; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
 .panel-head { padding: 13px 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; border-block-end: 1px solid var(--line); }
+.live-panel { grid-column: 1 / -1; content-visibility: auto; contain-intrinsic-block-size: auto 400px; }
+.live-content { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); }
+.live-stage { min-block-size: 230px; }
+#live-canvas { display: block; max-inline-size: 100%; max-block-size: 60vh; inline-size: auto; block-size: auto; }
+.live-actions { margin: 0 16px 14px; padding-inline-start: 1.6rem; max-block-size: 13rem; overflow: auto; }
+.live-actions li { margin-block: .35rem; }
+#live-clock { font-variant-numeric: tabular-nums; }
 .stage { display: grid; place-items: center; min-height: 230px; margin: 12px; background: var(--bg); border-radius: 8px; overflow: hidden; text-align: center; }
 .projection { position: relative; line-height: 0; min-inline-size: 0; max-inline-size: 100%; }
 #frame { display: block; max-inline-size: 100%; max-block-size: 66vh; inline-size: auto; block-size: auto; }
@@ -56,6 +63,7 @@ button:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
 footer { margin-block-start: 16px; }
 @media (max-width: 760px) {
   .workspace { grid-template-columns: minmax(0, 1fr); }
+  .live-content { grid-template-columns: minmax(0, 1fr); }
   .steps { max-block-size: none; }
 }
 

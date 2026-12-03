@@ -3,7 +3,9 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
+import threading
 import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -47,9 +49,11 @@ from unityctl.discovery import (
     read_bridge_info,
 )
 from unityctl.doctor import (
+    REALTIME_VISION_REQUIREMENTS,
     check_requirements,
     project_version_report,
     read_bridge_reference,
+    realtime_vision_guidance,
     repair_guidance,
     version_report,
 )
@@ -512,6 +516,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor.add_argument("--scenario-routes", action="store_true",
                         help="核验条件路由所需端点（不调用探针、不点击）")
+    doctor.add_argument("--realtime-vision", action="store_true",
+                        help="只读检查实时视觉路由、许可、主 Game View 和动态 Input System")
 
     build = subparsers.add_parser(
         "build",
@@ -1067,10 +1073,22 @@ def build_parser() -> argparse.ArgumentParser:
     pointer_cancel = gesture.add_parser("cancel", help="取消指定任务并释放输入")
     pointer_cancel.add_argument("--job-id", required=True)
 
-    watch = subparsers.add_parser("watch", help="在本机浏览器实时查看 Scenario 进度")
+    vision = subparsers.add_parser("vision", help="本机无模型的持续 Game View 视觉控制")
+    _add_project_option(vision)
+    vision_commands = vision.add_subparsers(dest="vision_command", required=True)
+    vision_run = vision_commands.add_parser("run", help="创建独立会话，由本机 OpenCV 追踪并驱动真实指针")
+    vision_run.add_argument("--vision-python", required=True, type=Path, help="已经安装 OpenCV 的隔离 Python")
+    vision_run.add_argument("--profile", required=True, type=Path, help="明确授权的匹配 ROI、阈值与持续时限 JSON")
+    vision_run.add_argument("--template", required=True, type=Path, help="明确指定用于定位的视觉模板")
+    vision_run.add_argument("--timeout", default=8, type=float, help="等待首次目标出现的秒数（1–60）")
+    vision_run.add_argument("--watch", action="store_true", help="为本次运行启动只读监看页，并先打印访问链接")
+    vision_run.add_argument("--record-evidence", action="store_true", help="保留少量动作元数据供回看，不保存画面")
+
+    watch = subparsers.add_parser("watch", help="在本机浏览器监看指定会话，或回看历史步骤")
     _add_project_option(watch)
     watch.add_argument("--session-id", help="固定 Agent 或 Scenario 会话；不指定则打开项目最近记录")
     watch.add_argument("--port", type=int, default=0, help="本机端口；默认随机分配")
+    watch.add_argument("--realtime", action="store_true", help="启用会话专属的只读实时 Game View 预览")
 
     runs = subparsers.add_parser("runs", help="统一查询 Agent、Scenario、UTF 和 Midscene 运行记录")
     _add_project_option(runs)
@@ -1199,6 +1217,7 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
         "build": cmd_build,
         "test": cmd_test,
         "watch": cmd_watch,
+        "vision": cmd_vision,
         "agent-run": cmd_agent_run,
         "runs": cmd_runs,
         "build-size": cmd_build_size,
@@ -2474,9 +2493,13 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
     bridge_reachable = False
     loaded_version = None
     capability_response = {}
+    vision_readiness = None
+    vision_requested = getattr(args, "realtime_vision", False)
     require_routes = list(args.require_route)
     if getattr(args, "scenario_routes", False):
         require_routes = list(dict.fromkeys(map(tuple, require_routes + list(scenario_routes.ROUTE_REQUIREMENTS))))
+    if vision_requested:
+        require_routes = list(dict.fromkeys(map(tuple, require_routes + REALTIME_VISION_REQUIREMENTS)))
     requested = bool(args.require_capability or require_routes)
     if info is not None:
         alive = is_pid_alive(info.pid)
@@ -2495,6 +2518,12 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
                     add("bridge_capabilities_query", True)
                 except BridgeClientError as exc:
                     add("bridge_capabilities_query", False, str(exc))
+                if vision_requested and all(item["state"] == "available" for item in
+                                            check_requirements(capability_response, [], REALTIME_VISION_REQUIREMENTS)):
+                    try:
+                        vision_readiness = client.get("vision/v1/status")
+                    except BridgeClientError:
+                        vision_readiness = {"ready": False, "reason": "vision_status_unavailable"}
         else:
             add("bridge_reachable", False, "editor process not alive")
 
@@ -2527,6 +2556,8 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
         recheck.extend(["--project", str(project_path)])
     if args.skills_target:
         recheck.extend(["--skills-target", args.skills_target])
+    if vision_requested:
+        recheck.append("--realtime-vision")
     for capability in args.require_capability:
         recheck.extend(["--require-capability", capability])
     for method, path in require_routes:
@@ -2540,6 +2571,8 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
         code = "bridge_capability_missing"
     elif "unverified" in states:
         code = "bridge_capability_unverified"
+    elif vision_requested and (vision_readiness or {}).get("ready") is not True:
+        code = "vision_not_ready"
     return {
         "ok": code == "ok",
         "code": code,
@@ -2547,7 +2580,8 @@ def cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
         "versions": versions,
         "warnings": warnings,
         "requirements": requirements,
-        "repairGuidance": repair_guidance(requirements, recheck),
+        "repairGuidance": repair_guidance(requirements, recheck) + realtime_vision_guidance(vision_readiness, recheck),
+        **({"realtimeVision": vision_readiness} if vision_requested else {}),
     }
 
 
@@ -2579,7 +2613,7 @@ def cmd_watch(args: argparse.Namespace) -> dict[str, Any]:
     if not 0 <= args.port <= 65535:
         raise CliError("invalid_argument", "端口必须在 0 至 65535 之间")
     try:
-        server, url = create_watch_server(project, args.port, args.session_id)
+        server, url = create_watch_server(project, args.port, args.session_id, realtime=args.realtime)
     except (OSError, ValueError) as exc:
         raise CliError("watch_unavailable", str(exc)) from exc
     with server:
@@ -2591,6 +2625,140 @@ def cmd_watch(args: argparse.Namespace) -> dict[str, Any]:
         except KeyboardInterrupt:
             pass
     return {"ok": True, "code": "ok", "status": "stopped"}
+
+
+def _run_vision_worker(command, session_id, timeout):
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)}
+    terminal = {}
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, env=env, start_new_session=True) as process:
+        def response_reader():
+            nonlocal terminal
+            for line in process.stdout:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if row.get("event") == "ready" and type(row.get("frameId")) is int:
+                    print(json.dumps({"event": "vision_ready", "sessionId": session_id, "frameId": row["frameId"]},
+                                     ensure_ascii=False), flush=True)
+                if row.get("event") in ("control_result", "error"):
+                    terminal = row
+
+        reader = threading.Thread(target=response_reader, daemon=True)
+        reader.start()
+        try:
+            exit_code = process.wait(timeout=timeout)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            reader.join(timeout=1)
+    return exit_code, terminal
+
+
+def _preflight_vision_worker(python: Path) -> None:
+    try:
+        probe = subprocess.run([str(python), "-I", "-c",
+                                "from unityctl.realtime_vision_worker import TemplateDetector; import cv2, numpy"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=15, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise CliError("vision_worker_preflight_timeout", "隔离 Python 未在 15 秒内完成依赖检查；未启动 Bridge 会话") from exc
+    except OSError:
+        probe = None
+    if probe is None or probe.returncode != 0:
+        raise CliError("vision_dependency_missing",
+                       "隔离 Python 无法加载实时视觉 worker 或 OpenCV。请在该环境安装支持实时视觉的 "
+                       "unity-run-bridge CLI 和 OpenCV 依赖，再重试；未启动 Bridge 会话")
+
+
+def cmd_vision(args: argparse.Namespace) -> dict[str, Any]:
+    from unityctl.realtime_vision_worker import load_profile
+
+    project = find_unity_project_root(args.project_path or Path.cwd())
+    python = args.vision_python.expanduser().absolute()
+    profile, template = (file.expanduser().absolute() for file in (args.profile, args.template))
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise CliError("vision_python_unavailable", "--vision-python 须指向可执行的隔离 Python")
+    if not 1 <= args.timeout <= 60 or not template.is_file():
+        raise CliError("invalid_argument", "--timeout 须为 1–60 秒，且 --template 必须是本机文件")
+    try:
+        load_profile(profile, continuous=True)
+    except (OSError, ValueError) as exc:
+        raise CliError("invalid_vision_profile", str(exc)) from exc
+
+    info = discover(project)
+    client = BridgeClient(info.base_url, info.token)
+    requirements = check_requirements(client.get_capabilities(), ["realtime-vision-v1"], REALTIME_VISION_REQUIREMENTS)
+    if any(item["state"] != "available" for item in requirements):
+        raise CliError("bridge_capability_missing", "实时视觉能力未核验；先运行 unityctl doctor --realtime-vision")
+    ready = client.get("vision/v1/status")
+    if ready.get("ready") is not True:
+        raise CliError(ready.get("reason") or "vision_not_ready", "实时控制未就绪；先运行 unityctl doctor --realtime-vision")
+    if ready.get("sessionActive") is not False:
+        raise CliError("session_busy", "已有 Bridge 会话；不会覆盖或结束其他会话")
+    _preflight_vision_worker(python)
+    state = project / ".unity-agent"
+    if state.is_symlink() or (state / "sessions").is_symlink():
+        raise CliError("invalid_session_path", "实时证据目录不得是符号链接")
+    session = create_session(project, "vision", None, "vision", "")
+    server, viewer, opened = None, None, False
+    reason, terminal, watch_url = None, {}, None
+    try:
+        client.post("session/start", {"sessionId": session.session_id, "sessionPath": str(session.session_path),
+                                      "requireIdleSession": True})
+        opened = True
+        update_session_status(session.session_path, "running", started_at=format_time(utc_now()))
+        if args.watch:
+            server, watch_url = create_watch_server(project, session_id=session.session_id, realtime=True)
+            viewer = threading.Thread(target=server.serve_forever, daemon=True)
+            viewer.start()
+            print(json.dumps({"event": "vision_watch", "sessionId": session.session_id, "url": watch_url},
+                             ensure_ascii=False), flush=True)
+        command = [str(python), "-I", "-m", "unityctl.realtime_vision_worker", "--project", str(project),
+                   "--session-id", session.session_id, "--profile", str(profile), "--template", str(template),
+                   "--continuous", "--timeout", str(args.timeout)]
+        if args.record_evidence:
+            command.append("--record-evidence")
+        exit_code, outcome = _run_vision_worker(command, session.session_id, args.timeout + 32)
+        terminal = outcome.get("control") or {}
+        if exit_code != 0:
+            reason = outcome.get("code") or outcome.get("reason") or "vision_worker_failed"
+        elif terminal.get("state") != "ended" or not terminal.get("deviceRemoved") or not terminal.get("releaseQueued"):
+            reason = "vision_control_release_unverified"
+    except subprocess.TimeoutExpired:
+        reason = "vision_worker_timeout"
+    except KeyboardInterrupt:
+        reason = "vision_run_interrupted"
+    except (OSError, ValueError, BridgeClientError) as exc:
+        reason = getattr(exc, "code", None) or "vision_run_failed"
+    finally:
+        if viewer is not None:
+            server.shutdown()
+            viewer.join()
+        if server is not None:
+            server.server_close()
+        if opened:
+            try:
+                client.post("session/end", {"requiredSessionId": session.session_id})
+            except BridgeClientError as exc:
+                if not reason:
+                    reason = exc.code
+        if reason:
+            mark_session_failed(session.session_path, reason, ended_at=format_time(utc_now()))
+        else:
+            update_session_status(session.session_path, "stopped", ended_at=format_time(utc_now()))
+    return {"ok": reason is None, "code": reason or "ok", "sessionId": session.session_id,
+            "sessionPath": str(session.session_path), "queued": terminal.get("queued"),
+            "releaseQueued": terminal.get("releaseQueued") is True, "deviceRemoved": terminal.get("deviceRemoved") is True,
+            "playerResult": "unverified", "historyCommand": watch_command(project, session.session_id)}
 
 
 def cmd_test(args: argparse.Namespace) -> dict[str, Any]:

@@ -104,6 +104,29 @@ def version_report(reference: str | None, loaded: Any) -> tuple[dict, list[dict]
     }, warnings
 
 
+REALTIME_VISION_REQUIREMENTS = [("GET", "vision/v1/status"), ("POST", "vision/v1/start"),
+                                ("GET", "vision/v1/latest"), ("POST", "vision/v1/control"),
+                                ("GET", "vision/v1/preview"), ("POST", "vision/v1/stop")]
+
+
+def realtime_vision_guidance(readiness, recheck):
+    if not readiness or readiness.get("ready") is True:
+        return []
+    reason = readiness.get("reason")
+    suggestions = {
+        "vision_not_allowed": ("confirm_preview_permission", True, "先请用户确认在此工程读取 Game View；不得自动改截图或实时预览权限。"),
+        "async_readback_unavailable": ("inspect_graphics_device", False, "确认编辑器主 Game View 与 GPU 异步读回可用；不要降级为桌面截屏。"),
+        "pointer_backend_unavailable": ("inspect_dynamic_input", False, "确认项目实际消费动态更新的 Input System；不切换设置或改用普通点击。"),
+        "vision_busy": ("wait_for_input_owner", False, "先等待当前输入或实时帧会话正常收尾；不要结束其他会话。"),
+    }
+    action, approval, message = suggestions.get(reason, (
+        "confirm_game_view_ready", False, "先进入 Play Mode，确认 Unity 在前台且主 Game 标签聚焦，再触发需要实时操作的内容。",
+    ))
+    return [{"action": action, "requiresApproval": approval, "message": message},
+            {"action": "verify_vision_ready", "requiresApproval": False, "argv": recheck,
+             "message": "重新检查就绪状态，不自动派发任何输入。"}]
+
+
 def check_requirements(
     response: dict, capabilities: list[str], routes: list[list[str]],
 ) -> list[dict]:

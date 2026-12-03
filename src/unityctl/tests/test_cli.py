@@ -1412,6 +1412,90 @@ def test_doctor_checks_versions_and_required_route_without_writing(
     assert [path.read_bytes() for path in paths] == before
 
 
+def test_doctor_realtime_vision_verifies_route_and_readiness_without_input(monkeypatch, tmp_path, capsys):
+    project = make_unity_project(tmp_path / "Game")
+    manifest = project / "Packages/manifest.json"
+    manifest.write_text(json.dumps({"dependencies": {cli.UNITY_AGENT_BRIDGE_PACKAGE_ID: cli.default_bridge_package_ref("0.7.2")}}))
+    unity = tmp_path / "Unity"
+    unity.touch()
+    cli.init_project_config(project_path=project, unity_path=unity)
+    monkeypatch.setattr(cli, "read_bridge_info", lambda path: make_bridge_info())
+    monkeypatch.setattr(cli, "is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(cli, "is_unity_project_locked", lambda path: False)
+    seen = []
+    def get(path):
+        seen.append(path)
+        return {"ready": False, "reason": "game_view_not_focused"}
+    client = FakeClient("http://127.0.0.1:1", "secret-token", status_response={"bridgeVersion": "0.7.2"})
+    monkeypatch.setattr(cli, "BridgeClient", lambda *args: client)
+    routes = [{"method": method, "path": path} for method, path in cli.REALTIME_VISION_REQUIREMENTS]
+    monkeypatch.setattr(client, "get_capabilities", lambda: {"routes": routes})
+    monkeypatch.setattr(client, "get", get, raising=False)
+    assert cli.main(["doctor", "--project", str(project), "--realtime-vision"]) == 1
+    response = json.loads(capsys.readouterr().out)
+    assert response["code"] == "vision_not_ready" and response["realtimeVision"]["reason"] == "game_view_not_focused"
+    assert response["repairGuidance"][-1]["argv"][:2] == ["unityctl", "doctor"]
+    assert seen == ["vision/v1/status"] and client.calls == [("status", None)]
+    routes.pop()
+    assert cli.main(["doctor", "--project", str(project), "--realtime-vision"]) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "bridge_capability_missing"
+    assert seen == ["vision/v1/status"]
+
+
+@pytest.mark.parametrize("scenario", ["ready", "session_busy", "vision_dependency_missing"])
+def test_vision_run_claims_only_idle_session_and_does_not_claim_a_game_assertion(monkeypatch, tmp_path, capsys, scenario):
+    import sys
+
+    project = make_unity_project(tmp_path / "Game")
+    profile, image = tmp_path / "profile.json", tmp_path / "test.ppm"
+    profile.write_text(json.dumps({"roi": [.2, .2, .8, .8], "threshold": .9, "ambiguityMargin": .1, "maxHoldMs": 500}))
+    image.touch()
+    client = FakeClient("http://127.0.0.1:1", "secret-token")
+    monkeypatch.setattr(cli, "discover", lambda project: make_bridge_info())
+    monkeypatch.setattr(cli, "BridgeClient", lambda *args: client)
+    routes = [{"method": method, "path": path} for method, path in cli.REALTIME_VISION_REQUIREMENTS]
+    monkeypatch.setattr(client, "get_capabilities", lambda: {"capabilities": ["realtime-vision-v1"], "routes": routes})
+    monkeypatch.setattr(client, "get", lambda path: {"ready": True, "sessionActive": scenario == "session_busy"}, raising=False)
+    posts = []
+    monkeypatch.setattr(client, "post", lambda path, body: posts.append((path, body)) or {"ok": True}, raising=False)
+    probes = []
+    def probe(command, **kwargs):
+        assert command[:3] == [sys.executable, "-I", "-c"]
+        assert "TemplateDetector" in command[-1] and "import cv2, numpy" in command[-1]
+        probes.append(command)
+        return cli.subprocess.CompletedProcess(command, int(scenario == "vision_dependency_missing"))
+    monkeypatch.setattr(cli.subprocess, "run", probe)
+    def worker(command, sid, timeout):
+        assert command[:3] == [sys.executable, "-I", "-m"] and "--record-evidence" in command
+        assert command[command.index("--session-id") + 1] == sid
+        return 0, {"control": {"state": "ended", "deviceRemoved": True, "releaseQueued": True, "queued": 5}}
+    monkeypatch.setattr(cli, "_run_vision_worker", worker)
+    assert cli.main(["vision", "--project", str(project), "run", "--vision-python", sys.executable,
+                     "--profile", str(profile), "--template", str(image), "--record-evidence"]) == int(scenario != "ready")
+    captured = capsys.readouterr()
+    outcome = json.loads(captured.out or captured.err)
+    assert len(probes) == int(scenario != "session_busy")
+    if scenario != "ready":
+        assert not posts and not (project / ".unity-agent" / "sessions").exists()
+        assert outcome["code"] == scenario
+    else:
+        assert [path for path, body in posts] == ["session/start", "session/end"]
+        assert posts[0][1]["requireIdleSession"] is True
+        assert posts[0][1]["sessionId"] == posts[1][1]["requiredSessionId"]
+        assert outcome["playerResult"] == "unverified" and outcome["queued"] == 5
+
+
+def test_vision_worker_preflight_has_a_deadline(monkeypatch, tmp_path):
+    def timeout(command, **kwargs):
+        assert kwargs["timeout"] == 15
+        raise cli.subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(cli.subprocess, "run", timeout)
+    with pytest.raises(cli.CliError) as error:
+        cli._preflight_vision_worker(tmp_path / "python")
+    assert error.value.code == "vision_worker_preflight_timeout"
+
+
 def test_doctor_keeps_local_reference_without_guessing_declared_version(tmp_path, capsys):
     project = make_unity_project(tmp_path / "Game")
     manifest = project / "Packages/manifest.json"

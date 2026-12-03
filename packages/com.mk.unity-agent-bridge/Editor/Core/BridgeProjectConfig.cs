@@ -47,6 +47,7 @@ namespace Mk.UnityAgentBridge.Editor
             return new Settings
             {
                 preferredPort = preferredPort,
+                RealtimeVisionEnabled = payload.capture?.realtime?.enabled == true,
                 ScreenshotCapture = new CaptureScreenshotSettings
                 {
                     Enabled = screenshotPayload.enabled,
@@ -93,6 +94,7 @@ namespace Mk.UnityAgentBridge.Editor
         private sealed class CapturePayload
         {
             public CaptureScreenshotPayload screenshot;
+            public RealtimeVisionPayload realtime;
         }
 
         /// <summary>
@@ -100,6 +102,12 @@ namespace Mk.UnityAgentBridge.Editor
         /// 保留这些初始值（等价于先 new 一个默认实例再做 overwrite），因此 config.json 完全不写
         /// "capture" 段或只写部分字段都能拿到正确的缺省语义。
         /// </summary>
+        [Serializable]
+        private sealed class RealtimeVisionPayload
+        {
+            public bool enabled = false;
+        }
+
         [Serializable]
         private sealed class CaptureScreenshotPayload
         {
@@ -164,6 +172,7 @@ namespace Mk.UnityAgentBridge.Editor
         public sealed class Settings
         {
             public int preferredPort;
+            public bool RealtimeVisionEnabled;
             public CaptureScreenshotSettings ScreenshotCapture = CaptureScreenshotSettings.Default();
             public GameplaySettings Gameplay = GameplaySettings.Default();
 

@@ -40,6 +40,17 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "realtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false,
+              "description": "显式允许使用前台主 Game View 实时帧；同时要求截图开启、允许 Agent 请求及 agentImageAccess=allow。"
+            }
+          }
+        },
         "screenshot": {
           "type": "object",
           "additionalProperties": false,
@@ -80,7 +91,7 @@
               "type": "string",
               "enum": ["allow", "deny"],
               "default": "allow",
-              "description": "多模态模型是否被允许读取截图内容；deny 时 agent 侧应只用截图做存证/人工查看，不喂给模型。Bridge 本身不做强制，由 CLI/skill 侧约定遵守。"
+              "description": "是否允许 Agent 读取画面。deny 时普通截图只用于存证或人工查看，实时预览和视觉控制由 Bridge 拒绝。"
             }
           }
         }

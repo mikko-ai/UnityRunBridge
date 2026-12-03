@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using Mk.UnityAgentBridge.Editor.Contracts;
+using Mk.UnityAgentBridge.Editor.Capture;
 using Mk.UnityAgentBridge.Editor.Jobs;
 using Mk.UnityAgentBridge.Editor.Json;
 using Mk.UnityAgentBridge.Editor.Routing;
@@ -16,7 +17,9 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
         private const string JobKind = "game-view-gesture";
         private const double StallSeconds = 0.5;
         private static Run active;
-        internal static bool IsActive => active != null;
+        // Other interaction routes share this ownership check with continuous control.
+        internal static bool IsActive => active != null || RealtimeGestureController.IsActive;
+        internal static bool HasTimedGesture => active != null;
 
         private sealed class Run
         {
@@ -25,6 +28,7 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
             internal GameViewSurface.GestureTarget Target;
             internal IGameViewPointerBackend Backend;
             internal IGameViewPointerDevice Device;
+            internal RealtimeVisionController.FrameGrant Vision;
             internal string AuditPath, SessionId;
             internal int SceneHandle, Frame, Samples, LastAtMs, ReleaseFrame;
             internal double LastAdvance, BeganAt;
@@ -38,10 +42,17 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
         {
             var result = JsonValue.NewObject();
             var backends = JsonValue.NewArray();
+            var continuous = JsonValue.NewArray();
             foreach (var backend in services.GetAll<IGameViewPointerBackend>())
+            {
                 backends.Add(JsonValue.FromString(backend.Name));
+                if (backend is IRealtimeGameViewPointerBackend realtime && realtime.SupportsDynamicDelivery)
+                    continuous.Add(JsonValue.FromString(backend.Name));
+            }
             result["ok"] = true;
             result["backends"] = backends;
+            result["continuousBackends"] = continuous;
+            result["busy"] = IsActive || InteractionGestureRunner.IsActive;
             result["activeJobId"] = active != null ? JsonValue.FromString(active.Job.JobId) : JsonValue.Null;
             bool ready = TryTarget(out var target, out string code);
             result["ready"] = ready;
@@ -58,7 +69,13 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
             return result;
         }
 
-        internal static object Start(BridgeRequestContext ctx, IBridgeServiceResolver services)
+        internal static object Start(BridgeRequestContext ctx, IBridgeServiceResolver services) =>
+            Start(ctx, services, fromVision: false);
+
+        internal static object StartFromVision(BridgeRequestContext ctx, IBridgeServiceResolver services) =>
+            Start(ctx, services, fromVision: true);
+
+        private static object Start(BridgeRequestContext ctx, IBridgeServiceResolver services, bool fromVision)
         {
             var body = ctx.Body;
             if (body == null || !body.TryGetString("backend", out string name)
@@ -67,7 +84,7 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
             var backend = services.GetAll<IGameViewPointerBackend>().FirstOrDefault(b => b.Name == name);
             if (backend == null)
                 return BridgeResponse.Failure("pointer_backend_unavailable", "当前工程不支持请求的玩家输入后端");
-            if (active != null || InteractionGestureRunner.IsActive)
+            if (IsActive || InteractionGestureRunner.IsActive)
                 return BridgeResponse.Failure("interaction_busy", "当前 Editor 已有输入执行者");
             if (!TryTarget(out var target, out string blocked))
                 return BridgeResponse.Failure(blocked, RejectionMessage(blocked));
@@ -76,17 +93,27 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
 
             string session = SessionService.CurrentSessionId;
             int scene = SceneManager.GetActiveScene().handle;
-            if (!body.TryGetString("frameToken", out var frameToken) || string.IsNullOrWhiteSpace(frameToken))
-                return BridgeResponse.Failure("gesture_frame_required", "先运行 snapshot，再用这张图和它的凭据执行手势");
-            if (!GameViewGestureReference.Current.Matches(frameToken, target, session, scene))
-                return BridgeResponse.Failure("gesture_frame_stale", "截图已失效：场景、Game View 或会话已改变，或截图已用过。请重新截图并核对轨迹");
+            RealtimeVisionController.FrameGrant vision = null;
+            if (fromVision)
+            {
+                vision = RealtimeVisionController.Consume(body, target.Size.x, target.Size.y);
+                if (vision == null)
+                    return BridgeResponse.Failure("vision_frame_stale", "帧引用已失效、已使用或不属于当前视口");
+            }
+            else
+            {
+                if (!body.TryGetString("frameToken", out var frameToken) || string.IsNullOrWhiteSpace(frameToken))
+                    return BridgeResponse.Failure("gesture_frame_required", "先运行 snapshot，再用这张图和它的凭据执行手势");
+                if (!GameViewGestureReference.Current.Matches(frameToken, target, session, scene))
+                    return BridgeResponse.Failure("gesture_frame_stale", "截图已失效：场景、Game View 或会话已改变，或截图已用过。请重新截图并核对轨迹");
+            }
 
             string auditPath = null;
             try { auditPath = System.IO.Path.Combine(ArtifactPathGuard.ResolveArtifactDirectory(), "game-view-gestures.jsonl"); }
             catch (Exception) { }  // Observability cannot change whether player input ran.
             var run = new Run
             {
-                Path = path, Target = target, Backend = backend, AuditPath = auditPath,
+                Path = path, Target = target, Backend = backend, AuditPath = auditPath, Vision = vision,
                 SessionId = session, SceneHandle = scene,
                 Frame = Time.frameCount, LastAdvance = EditorApplication.timeSinceStartup
             };
@@ -131,7 +158,7 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
                 Finish(reason, "手势任务超时，已停止；核对释放证据和当前画面，不要自动重放。");
         }
 
-        private static bool TryTarget(out GameViewSurface.GestureTarget target, out string code)
+        internal static bool TryTarget(out GameViewSurface.GestureTarget target, out string code)
         {
             target = default;
             code = "not_in_play_mode";
@@ -202,6 +229,11 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
                     // Wait past the player update that consumes the up event before removing the device.
                     if (frame >= run.ReleaseFrame + 2)
                         Finish(null, null);
+                    return;
+                }
+                if (run.Vision != null && !RealtimeVisionController.CanDispatch(run.Vision, run.Device == null))
+                {
+                    Finish("vision_frame_stale", "派发时视口、帧龄或实时帧会话已失效");
                     return;
                 }
                 if (run.Device == null)

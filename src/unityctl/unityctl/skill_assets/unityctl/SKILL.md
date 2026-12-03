@@ -89,6 +89,7 @@ unityctl doctor --require-capability interaction --require-route POST interactio
 | 同一界面按不同游戏状态选择可复跑分支，不调用模型 | `doctor --scenario-routes` / `scenario validate-routes/preview-routes/run-routes` | `references/scenario-routes.md` |
 | 可复跑验证脚本 | `scenario` | `references/scenario.md` |
 | 本机实时监看 Scenario 或 Agent 操作、回看截图、查询运行记录 | `watch` / `agent-run` / `scenario run --observe` / `runs list` / `runs show` | `references/observation.md` |
+| 动态游戏画面需连续调整且已授权，不用额外模型 | `doctor --realtime-vision` / `vision run` / `watch --session-id ID --realtime` | `references/observation.md` 的「动态片段」 |
 | 性能采样 / Player 构建 / 构建大小 / 健康检查 | `profile` / `build` / `build-size` / `health` | `references/profiling-build-health.md` |
 
 项目专属知识（界面约定等）不在本 skill 中：查看项目 `.agents/skills/` 下的其他 skill；如何编写见仓库 README「为你的项目编写自定义 skill」一节。

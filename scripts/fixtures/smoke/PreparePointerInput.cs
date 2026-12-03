@@ -31,6 +31,7 @@ public static class PreparePointerInput
     private static string backend;
 #if ENABLE_INPUT_SYSTEM
     private static Mouse virtualMouse;
+    private static Mouse foreignPointer;
 #endif
 
 #if UNITY_EDITOR_OSX
@@ -48,7 +49,30 @@ public static class PreparePointerInput
     private struct MacPoint { public double x, y; }
 #endif
 
-    static PreparePointerInput() => EditorApplication.update += Tick;
+    private static readonly string Domain = System.Guid.NewGuid().ToString("N");
+
+    static PreparePointerInput()
+    {
+        EditorApplication.update += Tick;
+        AssemblyReloadEvents.beforeAssemblyReload += ObserveBeforeBenchmarkReload;
+        if (File.Exists("vision-reload-requested.txt") && File.Exists("vision-reload-before.txt"))
+        {
+            File.Delete("vision-reload-requested.txt");
+            File.WriteAllText("vision-reload-after.txt", Domain);
+        }
+    }
+
+    private static void ObserveBeforeBenchmarkReload()
+    {
+        if (!File.Exists("vision-reload-requested.txt")) return;
+        int held = 0;
+#if ENABLE_INPUT_SYSTEM
+        foreach (var device in InputSystem.devices)
+            if (device is Mouse mouse && mouse.name.StartsWith("UnityRunBridgePointer", System.StringComparison.Ordinal) &&
+                mouse.leftButton.isPressed) held++;
+#endif
+        File.WriteAllText("vision-reload-before.txt", $"{Domain},{held}");
+    }
 
     public static void Setup()
     {
@@ -60,6 +84,13 @@ public static class PreparePointerInput
         var fixture = new GameObject("PointerInputFixture").AddComponent<PointerInputFixture>();
         fixture.rotateCamera = File.Exists("rotate-camera.fixture");
         fixture.target = fixture.rotateCamera ? camera.transform : cube.transform;
+        if (File.Exists("realtime-vision.fixture"))
+        {
+            // Only the realtime fixture project has this component; old smoke paths remain independent.
+            var vision = System.Type.GetType("RealtimeVisionTarget, Assembly-CSharp");
+            var component = fixture.gameObject.AddComponent(vision);
+            vision.GetField("moving").SetValue(component, fixture.rotateCamera);
+        }
         EditorSceneManager.SaveScene(scene, "Assets/Scenes/PointerInput.unity");
         foreach (var item in Resources.FindObjectsOfTypeAll(PlayModeView))
             if (item is EditorWindow window && !GameView.IsInstanceOfType(window)) window.Close();
@@ -88,10 +119,35 @@ public static class PreparePointerInput
                 return;
             }
             if (!EditorApplication.isPlaying || EditorApplication.isPaused) return;
-            if (command == "stall")
+            if (command == "vision-script-reload" && File.Exists("realtime-vision-reload.fixture"))
+            {
+                File.WriteAllText("vision-reload-requested.txt", Domain);
+                EditorUtility.RequestScriptReload();
+                return;
+            }
+#if ENABLE_INPUT_SYSTEM
+            if (File.Exists("realtime-vision-track.fixture") &&
+                (command == "vision-preempt" || command == "vision-clear-preempt"))
+            {
+                if (command == "vision-preempt")
+                {
+                    foreignPointer = InputSystem.AddDevice<Mouse>("FixtureForeignPointer");
+                    InputSystem.QueueStateEvent(foreignPointer,
+                        new MouseState { position = new Vector2(5, 15) }.WithButton(MouseButton.Left, true));
+                }
+                else if (foreignPointer?.added == true)
+                {
+                    InputSystem.RemoveDevice(foreignPointer);
+                    foreignPointer = null;
+                }
+                File.WriteAllText("pointer-preempt.txt", command);
+                return;
+            }
+#endif
+            if (command == "stall" || (File.Exists("realtime-vision-track.fixture") && command == "vision-stall"))
             {
                 // Fixture-only fault injection: do not let the trajectory jump over a stalled player loop.
-                System.Threading.Thread.Sleep(6000);
+                System.Threading.Thread.Sleep(command == "stall" ? 6000 : 400);
                 File.WriteAllText("pointer-stall.txt", "stalled");
                 return;
             }
@@ -142,13 +198,15 @@ public static class PreparePointerInput
                 var game = MainPlayView?.Invoke(null, null) as EditorWindow ?? EditorWindow.GetWindow(GameView);
                 game.Show();
                 game.Focus();
-                if (command == "resize")
+                if (command == "resize" || (File.Exists("realtime-vision.fixture") && command.StartsWith("vision-layout-")))
                 {
                     const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
                     var resize = GameView.GetMethod("SetCustomResolution", flags, null, new[] { typeof(Vector2), typeof(string) }, null);
                     var size = GameView.GetProperty("targetRenderSize", flags)?.GetValue(game);
                     var next = size is Vector2 previous && previous == new Vector2(720, 540)
                         ? new Vector2(800, 600) : new Vector2(720, 540);
+                    if (command == "vision-layout-640x480") next = new Vector2(640, 480);
+                    if (command == "vision-layout-480x640") next = new Vector2(480, 640);
                     if (resize == null)
                     {
                         File.WriteAllText("pointer-resize.txt", "unsupported");

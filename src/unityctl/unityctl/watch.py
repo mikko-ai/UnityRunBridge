@@ -6,26 +6,33 @@ import os
 import re
 import secrets
 import stat
+import threading
+import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote
 
 from unityctl.client import BridgeClient, BridgeClientError
 from unityctl.config import ConfigError
 from unityctl.discovery import DiscoveryError, is_pid_alive, read_bridge_info
 from unityctl.run_events import EVENT_FILE
+from unityctl.realtime_vision import fetch_preview
+from unityctl.vision_evidence import FILENAME as VISION_EVIDENCE, parse_vision_evidence, session_directory
 
 _ASSETS = {
     "": ("index.html", "text/html; charset=utf-8"),
     "watch.css": ("watch.css", "text/css; charset=utf-8"),
     "watch.js": ("watch.js", "text/javascript; charset=utf-8"),
+    "watch-live.js": ("watch-live.js", "text/javascript; charset=utf-8"),
 }
 _SESSION = re.compile(r"[\w.-]{1,160}")
 _FRAME = re.compile(r"[\w.-]{1,160}\.png")
 _EVENT_LIMIT = 2 * 1024 * 1024
 _FRAME_LIMIT = 25 * 1024 * 1024
+_PREVIEW_REASONS = {"vision_not_allowed", "vision_preview_unavailable", "game_view_application_background",
+                    "game_view_not_focused", "game_view_paused", "game_view_editor_busy", "not_in_play_mode"}
 
 
 def _valid_session_id(value: str) -> bool:
@@ -172,9 +179,56 @@ def _frame_for(project: Path, session_id: str, frame: str) -> bytes:
     return result
 
 
-def create_watch_server(project: Path, port: int = 0, session_id: str | None = None):
+def _vision_evidence_for(project: Path, session_id: str | None):
+    if session_id is None:
+        return None
+    try:
+        folder = session_directory(project, session_id)
+        return parse_vision_evidence(_ordinary_file(folder / VISION_EVIDENCE, 64 * 1024), session_id)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+class _Preview:
+    def __init__(self, project: Path, session_id: str):
+        self.project, self.session_id = project, session_id
+        self.scope = None
+        self.next_poll = 0.0
+        self.lock = threading.Lock()
+
+    def sample(self, after):
+        if not self.lock.acquire(blocking=False):
+            return None, "no_new_frame"
+        try:
+            now = time.monotonic()
+            if now < self.next_poll:
+                return None, "no_new_frame"
+            self.next_poll = now + .1
+            info = read_bridge_info(self.project)
+            if info.pid <= 0 or not is_pid_alive(info.pid):
+                return None, "vision_preview_unavailable"
+            result = fetch_preview(BridgeClient(info.base_url, info.token), self.session_id, after, self.scope)
+            if result is None:
+                return None, "no_new_frame"
+            self.scope, metadata, rgba = result
+            metadata["ageMs"] += round((time.monotonic() - now) * 1000)
+            if metadata["ageMs"] > 250:
+                return None, "no_new_frame"
+            return (metadata, rgba), None
+        except BridgeClientError as exc:
+            return None, exc.code if exc.code in _PREVIEW_REASONS else "vision_preview_unavailable"
+        except (DiscoveryError, ConfigError, OSError, ValueError):
+            return None, "vision_preview_unavailable"
+        finally:
+            self.lock.release()
+
+
+def create_watch_server(project: Path, port: int = 0, session_id: str | None = None, *, realtime: bool = False):
     if session_id is not None and not _valid_session_id(session_id):
         raise ValueError("无效的会话 ID")
+    if realtime and session_id is None:
+        raise ValueError("实时预览必须用 --session-id 固定当前会话")
+    preview = _Preview(project, session_id) if realtime else None
     key = secrets.token_urlsafe(24)
     resource = files("unityctl").joinpath("watch_assets")
     assets = {route: (resource.joinpath(filename).read_bytes(), media_type)
@@ -185,7 +239,7 @@ def create_watch_server(project: Path, port: int = 0, session_id: str | None = N
             # Do not log secret URL paths or project identities.
             pass
 
-        def _reply(self, status, media_type, body):
+        def _reply(self, status, media_type, body, *, frame_meta=None):
             self.send_response(status)
             self.send_header("Content-Type", media_type)
             self.send_header("Content-Length", str(len(body)))
@@ -196,12 +250,15 @@ def create_watch_server(project: Path, port: int = 0, session_id: str | None = N
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; script-src 'self'; style-src 'self'; "
                              "img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+            if frame_meta is not None:
+                self.send_header("X-Watch-Frame", json.dumps(frame_meta, ensure_ascii=True, separators=(",", ":")))
             self.end_headers()
             self.wfile.write(body)
 
         def do_GET(self):
             expected_host = f"127.0.0.1:{self.server.server_port}"
-            prefix, separator, route = self.path.removeprefix("/").partition("/")
+            request, _, query = self.path.partition("?")
+            prefix, separator, route = request.removeprefix("/").partition("/")
             if (self.headers.get("Host") != expected_host or not separator
                     or not prefix.isascii() or not hmac.compare_digest(prefix, key)):
                 return self._reply(404, "text/plain", b"Not found")
@@ -215,6 +272,8 @@ def create_watch_server(project: Path, port: int = 0, session_id: str | None = N
                 if not delimiter or not _valid_session_id(scoped_id) or (target is not None and target != scoped_id):
                     return self._reply(404, "text/plain", b"Not found")
                 target = scoped_id
+            if query and route != "live-frame":
+                return self._reply(404, "text/plain", b"Not found")
             if route in assets:
                 body, media_type = assets[route]
                 return self._reply(200, media_type, body)
@@ -228,7 +287,28 @@ def create_watch_server(project: Path, port: int = 0, session_id: str | None = N
                     result = {"sessionId": target if target is not None else session.name if session else None,
                               "scope": "session" if target is not None else "project",
                               "status": status, "events": events, "editor": _attach_editor(project)}
+                    if preview is not None:
+                        result["livePreviewEnabled"] = True
+                    evidence = _vision_evidence_for(project, result["sessionId"])
+                    if evidence:
+                        result["visionEvidence"] = evidence
+                    if status == "missing" and (evidence or preview is not None):
+                        try:
+                            session_directory(project, target)
+                            result["status"] = "vision-session"
+                        except ValueError:
+                            pass
                     return self._reply(200, "application/json", json.dumps(result, ensure_ascii=False).encode())
+                if preview is not None and target == session_id and route == "live-frame":
+                    params = parse_qs(query, strict_parsing=True, max_num_fields=1)
+                    after = params.get("after", ["0"])[0]
+                    if set(params) - {"after"} or not re.fullmatch(r"[0-9]{1,19}", after) or int(after) > 2**63 - 1:
+                        return self._reply(400, "application/json", b'{"code":"invalid_frame_cursor"}')
+                    packet, reason = preview.sample(int(after))
+                    if packet is None:
+                        return self._reply(200, "application/json", json.dumps({"code": reason}).encode())
+                    meta, rgba = packet
+                    return self._reply(200, "application/octet-stream", rgba, frame_meta=meta)
                 parts = route.split("/")
                 if len(parts) == 3 and parts[0] == "frame":
                     frame_session = unquote(parts[1], errors="strict")

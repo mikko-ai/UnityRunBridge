@@ -1,5 +1,7 @@
 import json
 import threading
+import time
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -27,6 +29,59 @@ def test_reads_only_complete_event_rows(tmp_path):
     assert len(read_events(session)) == 1
     assert select_session(tmp_path) == session
     assert select_session(tmp_path, "../sessions/测试-01") is None
+
+
+def test_watch_preview_requires_a_pinned_session(tmp_path):
+    with pytest.raises(ValueError, match="session-id"):
+        create_watch_server(tmp_path, realtime=True)
+
+
+def test_watch_preview_is_readonly_rate_limited_and_never_falls_back(tmp_path, monkeypatch):
+    from unityctl import watch
+
+    session = create_session(tmp_path, "live-session")
+    records = []
+    monkeypatch.setattr(watch, "read_bridge_info",
+                        lambda _: SimpleNamespace(pid=1, base_url="http://127.0.0.1:18901", token="private-bridge-token"))
+    monkeypatch.setattr(watch, "is_pid_alive", lambda _: True)
+    monkeypatch.setattr(watch, "_attach_editor", lambda _: {"online": True})
+
+    def fetch(client, name, after, scope):
+        records.append((name, after, scope))
+        assert client.token == "private-bridge-token"
+        if after > 5:
+            raise watch.BridgeClientError("stopped", "game_view_not_focused")
+        return ("aa" * 16, {"id": 6, "epoch": 4, "width": 1, "height": 1, "ageMs": 9}, b"\x00\xff\x01\xff")
+
+    monkeypatch.setattr(watch, "fetch_preview", fetch)
+    server, url = create_watch_server(tmp_path, session_id=session.name, realtime=True)
+    listener = threading.Thread(target=server.serve_forever)
+    listener.start()
+    try:
+        with urlopen(url + "state") as response:
+            assert json.load(response)["livePreviewEnabled"] is True
+        with urlopen(url + "live-frame?after=5") as response:
+            assert response.headers["Content-Type"] == "application/octet-stream"
+            metadata = json.loads(response.headers["X-Watch-Frame"])
+            assert "private-bridge-token" not in str(response.headers)
+            assert metadata["id"] == 6 and response.read() == bytes([0, 255, 1, 255])
+        with urlopen(url + "live-frame?after=6") as response:
+            assert json.load(response)["code"] == "no_new_frame"
+        time.sleep(.11)
+        with urlopen(url + "live-frame?after=6") as response:
+            assert json.load(response)["code"] == "game_view_not_focused"
+        assert records == [(session.name, 5, None), (session.name, 6, "aa" * 16)]
+        foreign = url.replace(f"session/{session.name}/", "session/another/")
+        for request, code in ((Request(foreign + "live-frame"), 404),
+                              (Request(url + "live-frame", method="POST"), 501),
+                              (Request(url + "live-frame?scope=foreign"), 400)):
+            with pytest.raises(HTTPError) as error:
+                urlopen(request)
+            assert error.value.code == code
+    finally:
+        server.shutdown()
+        listener.join()
+        server.server_close()
 
 
 def test_watch_live_readonly_scoped_endpoints(tmp_path):

@@ -64,7 +64,7 @@
     },
     "trigger": {
       "type": "string",
-      "enum": ["agent", "human", "script"]
+      "enum": ["agent", "human", "script", "vision"]
     },
     "task": {
       "type": "string"

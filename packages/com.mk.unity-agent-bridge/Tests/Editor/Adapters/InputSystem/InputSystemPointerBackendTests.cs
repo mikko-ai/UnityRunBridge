@@ -25,6 +25,27 @@ namespace Mk.UnityAgentBridge.Editor.Adapters.InputSystem.Tests
         }
 
         [Test]
+        public void ContinuousDeliveryRequiresDynamicInputUpdates()
+        {
+            var settings = UnityEngine.InputSystem.InputSystem.settings;
+            var previous = settings.updateMode;
+            try
+            {
+                var backend = new InputSystemGameViewPointer();
+                settings.updateMode = InputSettings.UpdateMode.ProcessEventsInDynamicUpdate;
+                Assert.That(backend.SupportsDynamicDelivery, Is.True);
+                settings.updateMode = InputSettings.UpdateMode.ProcessEventsInFixedUpdate;
+                Assert.That(backend.SupportsDynamicDelivery, Is.False);
+                settings.updateMode = InputSettings.UpdateMode.ProcessEventsManually;
+                Assert.That(backend.SupportsDynamicDelivery, Is.False);
+            }
+            finally
+            {
+                settings.updateMode = previous;
+            }
+        }
+
+        [Test]
         public void PlayerPointerQueuesMotionAndReleaseAndDoesNotLeaveItsDevice()
         {
             var prior = UnityEngine.InputSystem.InputSystem.AddDevice<Mouse>("PointerTestPrior");
