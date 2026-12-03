@@ -46,6 +46,28 @@ namespace Mk.UnityAgentBridge.Editor
             return surface != null && surface.IsCreated() ? surface : null;
         }
 
+        internal static bool TryFocusExistingMain(out string error)
+        {
+            error = "game_view_application_background";
+            if (Application.isBatchMode || !UnityEditorInternal.InternalEditorUtility.isApplicationActive)
+                return false;
+            var view = GetMainPlayModeView?.Invoke(null, null) as EditorWindow;
+            error = "game_view_not_primary";
+            if (view == null || view.GetType() != GameViewType)
+                return false;
+            error = "game_view_display_unsupported";
+            if (!IsPrimaryDisplay(view))
+                return false;
+            error = "game_view_application_background";
+            if (!UnityEditorInternal.InternalEditorUtility.isApplicationActive)
+                return false;
+            // Operate on this existing dock tab only; never launch/activate the application or show a new window.
+            if (EditorWindow.focusedWindow != view)
+                view.Focus();
+            error = null;
+            return true;
+        }
+
         // No Screen fallback or Device Simulator mapping for coordinate-driven player input.
         internal static bool TrySampleFocused(out GestureTarget target, out string error)
         {

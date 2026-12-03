@@ -1070,6 +1070,8 @@ def build_parser() -> argparse.ArgumentParser:
     pointer_run.add_argument("--no-wait", action="store_true", help="只返回任务 ID，用 status 查询、cancel 取消")
     pointer_status = gesture.add_parser("status", help="查询能力、视口状态或指定任务")
     pointer_status.add_argument("--job-id")
+    pointer_focus = gesture.add_parser("focus", help="仅在已授权且 Unity 已在前台时选中现有主 Game 标签")
+    pointer_focus.add_argument("--confirm", action="store_true", help="确认执行一次标签聚焦，不会发送玩家输入")
     pointer_cancel = gesture.add_parser("cancel", help="取消指定任务并释放输入")
     pointer_cancel.add_argument("--job-id", required=True)
 

@@ -14,6 +14,8 @@
 
 1. 稳定菜单继续走 UI 索引 / Scenario。只有使用方提供了模板、ROI/阈值/时限配置、隔离 OpenCV Python，并明确允许 Game View 读图和真实指针，才执行 `unityctl doctor --realtime-vision`。能力缺失或未就绪就停，不改配置或放宽焦点；不让普通点击接管。
 2. 隔离 Python 须安装支持实时视觉的 `unity-run-bridge` wheel 和 OpenCV 依赖。先进入 Unity 2022.3 Play Mode，保持主 Game View 前台聚焦。用 `unityctl vision run --vision-python PY --profile PROFILE --template IMAGE --watch` 开独立会话。收到 `vision_ready` 后再通过获准入口触发计时部分。出现 `vision_dependency_missing` 时停下并说明缺少独立环境依赖，不动其他会话或全局安装。
+
+需要把手势前置检查放进 Watch 时，用 `agent-run step --session-id ID --why "检查主 Game View" -- game-view-gesture status`。若 Unity 已在前台但 Game 标签未聚焦，先核验 `POST game-view-gesture/focus`，并取得项目和操作者授权，再用记录内的 `game-view-gesture focus --confirm` 单次聚焦；之后重新运行 status、截图。后台、权限缺失或输入忙时停止，不擅改配置、不抢前台。
 3. 把 `vision_watch` 这次真实输出的本地 URL 交给用户，也可用 `watch --session-id ID --realtime`；明确说明切走 Unity 的焦点会停止控制。只显示规则、指令和队列状态，不假装在展示内部推理。
 4. 经许可可加 `--record-evidence` 保存最多 24 条动作元数据，不保存连续画面；运行后用 `historyCommand`。按下、拖动或释放入队不代表玩法通过；核对实际游戏响应。丢目标、失焦或关停后不得自动重放。
 

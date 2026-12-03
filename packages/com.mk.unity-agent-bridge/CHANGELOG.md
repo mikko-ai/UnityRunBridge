@@ -4,7 +4,12 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [SemVer](https://semver.org/)。
 
-## [0.8.0]（候选，未发布）
+## [0.9.0]（候选，未发布）
+
+- 新增默认关闭的 `unityctl game-view-gesture focus --confirm`：工程显式授权后，仅在 Unity 已处于前台且 Play Mode 稳定时选中现有主 Game 标签，不发送玩家输入。
+- Agent 会话的 Watch 记录手势就绪状态、未就绪原因和聚焦结果。只读状态查询不消耗截图；聚焦后必须重新截图。既有手势派发守卫不变，仍不支持 Legacy Input。
+
+## [0.8.0]
 
 - Unity 2022.3 新增显式授权的 Game View 实时取帧与连续控制。通过可选的本地 OpenCV worker 识别模板并用 Input System 虚拟指针按住、调整和松开，不调用模型；默认 CLI 安装不增加 OpenCV 依赖。
 - 新增 `unityctl doctor --realtime-vision` 和 `unityctl vision run`。控制仅使用同会话的有效新帧；失焦、场景或视口变化、断流、设备接管和域重载时停止并清理虚拟指针，不降级为普通点击。

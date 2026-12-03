@@ -9,6 +9,21 @@ from unityctl.jobs import JobTimeout
 FRAME_TOKEN = "a" * 32
 
 
+def test_focus_requires_confirmation_and_only_posts_the_authorized_route(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(game_view_gesture, "discover", lambda _: SimpleNamespace(base_url="local", token="unused"))
+    monkeypatch.setattr(game_view_gesture, "require_bridge_route",
+                        lambda _, capability, method, route: seen.append((capability, method, route)))
+    monkeypatch.setattr(game_view_gesture, "BridgeClient", lambda *_: SimpleNamespace(
+        post=lambda route, body: seen.append((route, body)) or {"ok": True, "ready": True}))
+    assert game_view_gesture.run(SimpleNamespace(gesture_action="focus", confirm=False), tmp_path)["code"] == (
+        "game_view_focus_confirmation_required")
+    assert seen == []
+    assert game_view_gesture.run(SimpleNamespace(gesture_action="focus", confirm=True), tmp_path)["ready"]
+    assert seen == [("game-view-gesture", "POST", "game-view-gesture/focus"),
+                    ("game-view-gesture/focus", {"confirm": True})]
+
+
 def path_at(project):
     path = project / "gesture.json"
     path.write_text(json.dumps({"referenceWidth": 640, "referenceHeight": 360, "points": [
@@ -89,6 +104,10 @@ def test_agent_gesture_uses_fresh_frame_and_needs_separate_scene_assertion(tmp_p
                 "referenceScreen": {"width": 640, "height": 360}, **receipt}
 
     def dispatch_pointer(args):
+        if args.gesture_action == "status":
+            return {"ok": True, "ready": False, "reason": "game_view_not_focused"}
+        if args.gesture_action == "focus":
+            return {"ok": True, "ready": True, "code": "game_view_focus_requested"}
         calls.append(args.frame_token)
         return {"ok": True, "inputDispatched": True, "released": True, "referenceWidth": 640,
                 "referenceHeight": 360, "trajectory": args.gesture_payload["points"]}
@@ -102,6 +121,14 @@ def test_agent_gesture_uses_fresh_frame_and_needs_separate_scene_assertion(tmp_p
     assert invoke(*step, "--", "snapshot")[0] == 0
     assert invoke(*step, "--frame", "gesture-frame.png", *gesture, "--frame-token", "b" * 32)[0] == 1
     assert invoke(*step, "--expect", "released=true", "--frame", "gesture-frame.png", *gesture)[0] == 1
+    assert invoke(*step, "--", "game-view-gesture", "focus", "--confirm")[0] == 0
+    assert invoke(*step, "--frame", "gesture-frame.png", *gesture)[0] == 1
+    assert invoke(*step, "--", "snapshot")[0] == 0
+    assert invoke(*step, "--", "game-view-gesture", "status")[1]["code"] == "game_view_not_focused"
+    rows = [json.loads(line) for line in (tmp_path / ".unity-agent/sessions" / run["sessionId"] /
+                                           "run-events.jsonl").read_text().splitlines()]
+    assert rows[-1]["timingClass"] == "readiness" and rows[-1]["status"] == "passed"
+    assert "game-view-gesture status" in rows[-1]["command"]
     assert invoke(*step, "--frame", "gesture-frame.png", *gesture)[0] == 0
     assert invoke(*step, "--frame", "gesture-frame.png", *gesture)[0] == 1
     assert calls == [FRAME_TOKEN]

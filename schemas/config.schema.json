@@ -36,6 +36,17 @@
       "type": ["string", "null"],
       "description": "可选：默认打开或运行的场景路径。"
     },
+    "interaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowGameViewFocus": {
+          "type": "boolean",
+          "default": false,
+          "description": "允许一次且显式确认的主 Game 标签聚焦；Unity 必须已在前台，不发送输入。"
+        }
+      }
+    },
     "capture": {
       "type": "object",
       "additionalProperties": false,

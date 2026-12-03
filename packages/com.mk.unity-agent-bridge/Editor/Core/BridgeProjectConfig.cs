@@ -48,6 +48,7 @@ namespace Mk.UnityAgentBridge.Editor
             {
                 preferredPort = preferredPort,
                 RealtimeVisionEnabled = payload.capture?.realtime?.enabled == true,
+                GameViewFocusAllowed = payload.interaction?.allowGameViewFocus == true,
                 ScreenshotCapture = new CaptureScreenshotSettings
                 {
                     Enabled = screenshotPayload.enabled,
@@ -82,6 +83,13 @@ namespace Mk.UnityAgentBridge.Editor
             public BridgePayload bridge;
             public CapturePayload capture;
             public GameplayPayload gameplay;
+            public InteractionPayload interaction;
+        }
+
+        [Serializable]
+        private sealed class InteractionPayload
+        {
+            public bool allowGameViewFocus;
         }
 
         [Serializable]
@@ -173,6 +181,7 @@ namespace Mk.UnityAgentBridge.Editor
         {
             public int preferredPort;
             public bool RealtimeVisionEnabled;
+            public bool GameViewFocusAllowed;
             public CaptureScreenshotSettings ScreenshotCapture = CaptureScreenshotSettings.Default();
             public GameplaySettings Gameplay = GameplaySettings.Default();
 

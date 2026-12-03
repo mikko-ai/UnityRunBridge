@@ -100,6 +100,7 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Contract
             {
                 int beforeGameplay = result.FindIndex(route => route.Path == "gameplay/commands");
                 result.InsertRange(beforeGameplay, new[] { ("GET", "game-view-gesture/status"),
+                    ("POST", "game-view-gesture/focus"),
                     ("POST", "game-view-gesture/start"), ("POST", "game-view-gesture/cancel") });
             }
             return result;

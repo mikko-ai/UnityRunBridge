@@ -187,6 +187,7 @@ namespace Mk.UnityAgentBridge.Editor
         public void RegisterRoutes(IRouteRegistrar routes, IBridgeServiceResolver services)
         {
             routes.Map("GET", "game-view-gesture/status", _ => GameViewGestureRunner.Status(services));
+            routes.Map("POST", "game-view-gesture/focus", ctx => GameViewGestureRunner.Focus((BridgeRequestContext)ctx));
             routes.Map("POST", "game-view-gesture/start", ctx => GameViewGestureRunner.Start((BridgeRequestContext)ctx, services));
             routes.Map("POST", "game-view-gesture/cancel", ctx => GameViewGestureRunner.Cancel((BridgeRequestContext)ctx));
         }

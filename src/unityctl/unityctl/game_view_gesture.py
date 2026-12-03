@@ -67,6 +67,8 @@ def _cancel(client: BridgeClient, job_id: str) -> bool:
 
 def run(args, project: Path) -> dict:
     action = args.gesture_action
+    if action == "focus" and not args.confirm:
+        return {"ok": False, "code": "game_view_focus_confirmation_required", "message": "聚焦需要 --confirm"}
     if action == "run":
         if not _NAME.fullmatch(args.backend):
             raise ValueError("需显式指定有效的玩家输入后端名")
@@ -85,6 +87,9 @@ def run(args, project: Path) -> dict:
     if action == "status":
         require_bridge_route(client, CAPABILITY, "GET", _PREFIX + "status")
         return client.get(_PREFIX + "status")
+    if action == "focus":
+        require_bridge_route(client, CAPABILITY, "POST", _PREFIX + "focus")
+        return client.post(_PREFIX + "focus", {"confirm": True})
     if action == "cancel":
         require_bridge_route(client, CAPABILITY, "POST", _PREFIX + "cancel")
         return client.post(_PREFIX + "cancel", {"jobId": _job_id(args.job_id)})

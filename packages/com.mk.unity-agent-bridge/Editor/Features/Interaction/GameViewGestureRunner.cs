@@ -72,6 +72,34 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
         internal static object Start(BridgeRequestContext ctx, IBridgeServiceResolver services) =>
             Start(ctx, services, fromVision: false);
 
+        internal static object Focus(BridgeRequestContext ctx)
+        {
+            if (ctx.Body?.GetBoolean("confirm") != true)
+                return BridgeResponse.Failure("game_view_focus_confirmation_required", "聚焦前需要显式确认。");
+            try
+            {
+                if (!BridgeProjectConfig.Load().GameViewFocusAllowed)
+                    return BridgeResponse.Failure("game_view_focus_not_allowed", "项目未授权聚焦主 Game 标签。");
+            }
+            catch (Exception)
+            {
+                return BridgeResponse.Failure("game_view_focus_not_allowed", "无法读取项目聚焦授权。");
+            }
+            if (IsActive || InteractionGestureRunner.IsActive)
+                return BridgeResponse.Failure("interaction_busy", "已有输入任务；不会在任务运行中切换标签。");
+            if (!TryStablePlayMode(out string reason) || !GameViewSurface.TryFocusExistingMain(out reason))
+                return BridgeResponse.Failure(reason, RejectionMessage(reason));
+
+            GameViewGestureReference.Current.Invalidate();
+            bool ready = TryTarget(out _, out reason);
+            var result = JsonValue.NewObject();
+            result["ok"] = true;
+            result["code"] = "game_view_focus_requested";
+            result["ready"] = ready;
+            if (!ready) result["reason"] = reason;
+            return result;
+        }
+
         internal static object StartFromVision(BridgeRequestContext ctx, IBridgeServiceResolver services) =>
             Start(ctx, services, fromVision: true);
 
@@ -161,6 +189,11 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
         internal static bool TryTarget(out GameViewSurface.GestureTarget target, out string code)
         {
             target = default;
+            return TryStablePlayMode(out code) && GameViewSurface.TrySampleFocused(out target, out code);
+        }
+
+        private static bool TryStablePlayMode(out string code)
+        {
             code = "not_in_play_mode";
             if (!EditorApplication.isPlaying || !EditorApplication.isPlayingOrWillChangePlaymode)
                 return false;
@@ -170,7 +203,8 @@ namespace Mk.UnityAgentBridge.Editor.Interaction
             code = "game_view_editor_busy";
             if (EditorApplication.isCompiling || EditorApplication.isUpdating)
                 return false;
-            return GameViewSurface.TrySampleFocused(out target, out code);
+            code = null;
+            return true;
         }
 
         internal static string RejectionMessage(string code) => code switch

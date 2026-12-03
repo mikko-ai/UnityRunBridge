@@ -47,7 +47,7 @@ namespace Mk.UnityAgentBridge.Editor.Tests.Routing
             JsonValue response = CapabilitiesController.BuildResponse();
             bool playerPointer = UnityEditor.Compilation.CompilationPipeline.GetAssemblies()
                 .Any(assembly => assembly.name == "Mk.UnityAgentBridge.Editor.Adapters.InputSystem");
-            int optionalRoutes = playerPointer ? 3 : 0;
+            int optionalRoutes = playerPointer ? 4 : 0;
             int optionalCapabilities = playerPointer ? 1 : 0;
             if (HasUguiCapabilities())
             {

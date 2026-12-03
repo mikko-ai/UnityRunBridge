@@ -207,9 +207,14 @@ def run_agent(project: Path, args, parse, execute, error_payload):
             if nested.session_path or nested.latest:
                 raise AgentRunError("Agent 会话的 stop 不能再传 --session-path 或 --latest")
             nested.keep_console_session = True
-        if action == "game-view-gesture":
-            if nested.gesture_action != "run" or nested.no_wait or expectation:
-                raise AgentRunError("记录内只允许等待完成的手势 run；游戏是否响应需另做断言")
+        gesture_action = nested.gesture_action if action == "game-view-gesture" else None
+        if gesture_action == "status" and nested.job_id:
+            raise AgentRunError("记录内的手势 status 只用于检查当前视口，不查询其他任务")
+        if gesture_action not in {None, "run", "status", "focus"}:
+            raise AgentRunError("记录内手势只允许 status、focus 或等待完成的 run")
+        if gesture_action == "run":
+            if nested.no_wait or expectation:
+                raise AgentRunError("记录内的手势 run 必须等待完成；游戏是否响应需另做断言")
             if nested.frame_token is not None:
                 raise AgentRunError("agent-run 从 --frame 自动读取截图凭据，无需传入 --frame-token")
             try:
@@ -219,10 +224,11 @@ def run_agent(project: Path, args, parse, execute, error_payload):
 
         frame = None
         marker = None
-        if action in {"click-at", "game-view-gesture"}:
+        if action == "click-at" or gesture_action == "run":
             shot = None
             for row in reversed(records):
-                if row.get("type") != "step-finished" or row.get("action") in _READ_ONLY:
+                if (row.get("type") != "step-finished" or row.get("action") in _READ_ONLY
+                        or row.get("action") == "game-view-gesture" and row.get("timingClass") == "readiness"):
                     continue
                 if row.get("action") == "snapshot" and row.get("status") == "passed":
                     shot = row
@@ -262,6 +268,8 @@ def run_agent(project: Path, args, parse, execute, error_payload):
         except KeyboardInterrupt:
             result = {"ok": False, "code": "agent_step_interrupted", "message": "步骤中断；检查现场，不自动重试"}
         timings = {"durationMs": (time.monotonic_ns() - started) / 1_000_000, "timingClass": _TIMING_CLASSES[action]}
+        if gesture_action == "status":
+            timings["timingClass"] = "readiness"
         step.update(timings)
         if action == "input":
             applied = result.get("ok") is True
@@ -300,7 +308,16 @@ def run_agent(project: Path, args, parse, execute, error_payload):
                                      else "agent_expectation_path_invalid")
         if isinstance(result.get("clicked"), str):
             step["clicked"] = result["clicked"]
-        step["code"] = expectation_error or result.get("code") or ("ok" if passed else "failed")
+        readiness_code = None
+        if gesture_action in {"status", "focus"} and result.get("ok") is True:
+            if result.get("busy") is True:
+                readiness_code = "interaction_busy"
+            elif result.get("ready") is False:
+                reason = result.get("reason")
+                readiness_code = reason if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,64}", reason) else "game_view_not_ready"
+            elif result.get("ready") is True and gesture_action == "status":
+                readiness_code = "game_view_ready"
+        step["code"] = expectation_error or readiness_code or result.get("code") or ("ok" if passed else "failed")
         events.emit("step-finished", {**step, "status": "passed" if passed else "failed"})
         return {**result, **timings, "ok": passed, "code": step["code"], "sessionId": session.name,
                 **({"verification": step["verification"]} if "verification" in step else {})}

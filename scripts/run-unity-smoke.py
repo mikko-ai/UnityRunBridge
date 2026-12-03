@@ -1000,7 +1000,8 @@ class PointerForegroundUnavailable(AssertionError):
 
 
 def run_pointer_input_probe(base, unity, *, rotate_camera, backend, input_mode, upm=None, focus_timeout=90,
-                            realtime=False, mac_launch_services=False, vision_python=None, benchmark_options=None):
+                            realtime=False, mac_launch_services=False, vision_python=None, benchmark_options=None,
+                            verify_focus=False):
     title = "camera" if rotate_camera else "world-object"
     deps = {"com.mk.unity-agent-bridge": f"file:{upm or BRIDGE}",
             "com.unity.modules.jsonserialize": "1.0.0", "com.unity.modules.physics": "1.0.0"}
@@ -1051,6 +1052,9 @@ def run_pointer_input_probe(base, unity, *, rotate_camera, backend, input_mode, 
         if backend == "production":
             verify_pointer_refusal(project, "not_in_play_mode", evidence="production-refused-edit-mode.json")
         cli(project, "play", "--scene", "Assets/Scenes/PointerInput.unity", timeout=70)
+        if verify_focus:
+            verify_authorized_game_view_focus(project, title, focus_timeout=focus_timeout)
+            return
         if realtime == "action":
             verify_realtime_action(project, title, focus_timeout=focus_timeout, worker_python=vision_python)
             return
@@ -1936,6 +1940,80 @@ def verify_realtime_reload(project, title, *, focus_timeout):
                 raise
 
 
+def verify_authorized_game_view_focus(project, title, *, focus_timeout):
+    from unityctl.watch import create_watch_server
+
+    command = "game-view-gesture"
+    cli(project, command, "focus", expected="game_view_focus_confirmation_required")
+    cli(project, command, "focus", "--confirm", expected="game_view_focus_not_allowed")
+    config = project / ".unity-agent/config.json"
+    write_json(config, {**json.loads(config.read_text()), "interaction": {"allowGameViewFocus": True}})
+    deadline = time.monotonic() + focus_timeout
+    while time.monotonic() < deadline:
+        if cli(project, command, "status")["ready"]:
+            break
+        time.sleep(.2)
+    else:
+        raise PointerForegroundUnavailable((title, "initial foreground Game View unavailable"))
+
+    stale = cli(project, "snapshot")
+    width, height = (stale["referenceScreen"][k] for k in ("width", "height"))
+    path = project / "focus-trajectory.json"
+    write_json(path, {"referenceWidth": width, "referenceHeight": height, "points": [
+        {"atMs": 0, "x": int(width * .30), "y": int(height * .50)},
+        {"atMs": 400, "x": int(width * .60), "y": int(height * .50)},
+    ]})
+    session = cli(project, "agent-run", "start", "--name", "authorized-focus")["sessionId"]
+    step = ("agent-run", "step", "--session-id", session, "--why", "核验聚焦及实际玩家手势")
+    pointer_control(project, "blur")
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if cli(project, command, "status").get("reason") == "game_view_not_focused":
+            break
+        time.sleep(.05)
+    else:
+        raise AssertionError("fixture did not switch to a non-Game editor tab")
+    refused = cli(project, *step, "--", command, "status")
+    assert refused["reason"] == "game_view_not_focused" and not refused["ready"], refused
+    before = json.loads((project / "pointer-player.json").read_text())
+    cli(project, *step, "--", command, "focus", "--confirm")
+    ready = cli(project, *step, "--expect", "ready=true", "--", command, "status")
+    assert ready["ready"] and not ready["busy"], ready
+    after_focus = json.loads((project / "pointer-player.json").read_text())
+    assert (after_focus["down"], after_focus["moved"], after_focus["up"]) == (
+        before["down"], before["moved"], before["up"]), after_focus
+    cli(project, command, "run", "--backend", "input-system", "--trajectory", path,
+        "--frame-token", stale["gestureFrameToken"], expected="gesture_frame_stale")
+    fresh = cli(project, *step, "--", "snapshot")
+    result = cli(project, *step, "--frame", Path(fresh["path"]).name, "--", command, "run",
+                 "--backend", "input-system", "--trajectory", path)
+    assert result["inputDispatched"] and result["released"], result
+    actual = json.loads((project / "pointer-player.json").read_text())
+    assert actual["down"] == before["down"] + 1 and actual["up"] == before["up"] + 1, actual
+    assert actual["moved"] > before["moved"], actual
+    assert abs(actual["targetChange"] - before["targetChange"]) > .01, actual
+    assert_no_virtual_pointer(project)
+    cli(project, "agent-run", "finish", "--session-id", session)
+    server, url = create_watch_server(project, session_id=session)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        with urlopen(url + "state", timeout=2) as response:
+            watch = json.load(response)
+        assert watch["sessionId"] == session
+        codes = {r.get("code") for r in watch["events"] if r.get("type") == "step-finished"}
+        assert {"game_view_not_focused", "game_view_focus_requested", "game_view_ready"} <= codes, codes
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+    write_json(project / "authorized-focus-report.json",
+               {"sessionId": session, "refusedBefore": refused["reason"], "readyAfter": ready["ready"],
+                "oldFrameRejected": True, "focusSentNoInput": True, "gameConsumedDragAndRelease": True,
+                "watchRecordedBothStates": True})
+    print(f"{title}: authorized focus, checked live readiness and actual drag", flush=True)
+
+
 def verify_player_gesture(project, title, *, focus_timeout):
     entry = "game-view-gesture"
     state_file = project / "pointer-player.json"
@@ -2614,6 +2692,8 @@ def main():
     parser.add_argument("--pointer-backend", choices=("queue", "window", "mac-targeted", "input-system", "production"), default="window",
                         help="只用于 pointer-input-probe；显式选择夹具投递路径，不自动回退")
     parser.add_argument("--pointer-input-mode", choices=("legacy", "input-system", "both"), default="legacy")
+    parser.add_argument("--verify-game-view-focus", action="store_true",
+                        help="在自有夹具验证公开聚焦命令、旧帧拒绝及 Watch 就绪记录")
     parser.add_argument("--pointer-focus-timeout", type=int, default=90,
                         help="正式手势验收等待其专用 Game 页切到前台的秒数（5–600）")
     parser.add_argument("--pointer-macos-launch-services", action="store_true",
@@ -2624,6 +2704,9 @@ def main():
     parser.add_argument("--benchmark-fixture", choices=("both", "camera", "world-object"), default="both",
                         help="排障时仅采集一个夹具；单夹具报告不能通过正式验收")
     args = parser.parse_args()
+    if args.verify_game_view_focus and (args.suite != "pointer-input-probe" or args.pointer_backend != "production"
+                                       or args.pointer_input_mode == "legacy"):
+        parser.error("--verify-game-view-focus requires production pointer-input-probe with Input System")
     if args.suite == "realtime-vision-package-doctor":
         if not args.expect_realtime_bridge or not args.upm or args.upm.suffix != ".tgz" or not args.upm.is_file():
             parser.error("package doctor requires --expect-realtime-bridge and a local --upm .tgz")
@@ -2792,7 +2875,8 @@ def main():
                                         backend=args.pointer_backend, input_mode=args.pointer_input_mode,
                                         upm=args.upm.resolve() if args.upm else None,
                                         focus_timeout=args.pointer_focus_timeout,
-                                        mac_launch_services=args.pointer_macos_launch_services)
+                                        mac_launch_services=args.pointer_macos_launch_services,
+                                        verify_focus=args.verify_game_view_focus)
             except PointerForegroundUnavailable as exc:
                 unfocused.append(exc.args[0])
         if unfocused:
