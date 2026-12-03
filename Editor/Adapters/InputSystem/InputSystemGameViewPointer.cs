@@ -5,9 +5,11 @@ using UnityEngine.InputSystem.LowLevel;
 
 namespace Mk.UnityAgentBridge.Editor.Adapters.InputSystem
 {
-    internal sealed class InputSystemGameViewPointer : IGameViewPointerBackend
+    internal sealed class InputSystemGameViewPointer : IRealtimeGameViewPointerBackend
     {
         public string Name => "input-system";
+        public bool SupportsDynamicDelivery => UnityEngine.InputSystem.InputSystem.settings?.updateMode ==
+            InputSettings.UpdateMode.ProcessEventsInDynamicUpdate;
         public IGameViewPointerDevice Open()
         {
             if (Mouse.current?.leftButton.isPressed == true)

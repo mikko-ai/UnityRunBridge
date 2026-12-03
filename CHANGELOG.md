@@ -4,6 +4,13 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 [SemVer](https://semver.org/)。
 
+## [0.8.0]（候选，未发布）
+
+- Unity 2022.3 新增显式授权的 Game View 实时取帧与连续控制。通过可选的本地 OpenCV worker 识别模板并用 Input System 虚拟指针按住、调整和松开，不调用模型；默认 CLI 安装不增加 OpenCV 依赖。
+- 新增 `unityctl doctor --realtime-vision` 和 `unityctl vision run`。控制仅使用同会话的有效新帧；失焦、场景或视口变化、断流、设备接管和域重载时停止并清理虚拟指针，不降级为普通点击。
+- `watch --realtime --session-id` 增加只读同源实时预览，区分画面更新、动作入队与已验证的游戏响应；停止或画面过期时清空预览。步骤回放保持独立，默认不录像。
+- 增加横竖屏实时基准、故障注入和 Play Mode 域重载测试；更新 Agent Skill 和诊断说明。旧截图、历史 Watch、Scenario、UTF 与 Midscene 记录继续兼容。
+
 ## [0.7.2]
 
 本次经确认作为一次性 Patch 例外；后续含兼容新功能的批次仍按 Minor 发布。

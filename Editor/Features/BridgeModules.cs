@@ -119,6 +119,36 @@ namespace Mk.UnityAgentBridge.Editor
         }
     }
 
+    [BridgeModule]
+    public sealed class RealtimeVisionBridgeModule : IBridgeModule, IBridgeLifecycle
+    {
+        public string Capability => "realtime-vision-v1";
+        public int Order => 45;
+        public bool IsAvailable(IBridgeServiceResolver services)
+        {
+            try { return BridgeProjectConfig.Load().RealtimeVisionEnabled; }
+            catch (System.Exception) { return false; } // 配置错误时不开放像素流，保留其它 Bridge 模块。
+        }
+
+        public void RegisterRoutes(IRouteRegistrar routes, IBridgeServiceResolver services)
+        {
+            routes.Map("POST", "vision/v1/start", ctx => RealtimeVisionController.Start((BridgeRequestContext)ctx));
+            routes.Map("GET", "vision/v1/status", _ => RealtimeVisionController.Status(services));
+            routes.Map("GET", "vision/v1/latest", ctx => RealtimeVisionController.Latest((BridgeRequestContext)ctx));
+            routes.Map("GET", "vision/v1/preview", ctx => RealtimeVisionController.Preview((BridgeRequestContext)ctx));
+            if (services != null && services.GetAll<IGameViewPointerBackend>().Count > 0)
+            {
+                routes.Map("POST", "vision/v1/gesture", ctx => GameViewGestureRunner.StartFromVision((BridgeRequestContext)ctx, services));
+                routes.Map("POST", "vision/v1/control", ctx => RealtimeGestureController.Command((BridgeRequestContext)ctx, services));
+            }
+            routes.Map("POST", "vision/v1/stop", ctx => RealtimeVisionController.Stop((BridgeRequestContext)ctx));
+        }
+
+        public void Start() { }
+        public void Stop() => RealtimeVisionController.Close();
+        public void Dispose() => Stop();
+    }
+
     /// <summary>interaction：click / input / set-value / long-press / drag；无 IInteractionBackend 时整组不注册。</summary>
     [BridgeModule]
     public sealed class InteractionBridgeModule : IBridgeModule

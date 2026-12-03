@@ -10,6 +10,12 @@ namespace Mk.UnityAgentBridge.Editor.Contracts
         IGameViewPointerDevice Open();
     }
 
+    /// <summary>Opt-in for delivery immediately before the dynamic player input phase.</summary>
+    public interface IRealtimeGameViewPointerBackend : IGameViewPointerBackend
+    {
+        bool SupportsDynamicDelivery { get; }
+    }
+
     public interface IGameViewPointerDevice : IDisposable
     {
         bool IsCurrent { get; }

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using Mk.UnityAgentBridge.Editor.Json;
+using Mk.UnityAgentBridge.Editor.Routing;
 using UnityEngine;
 
 namespace Mk.UnityAgentBridge.Editor.Host
@@ -16,6 +17,18 @@ namespace Mk.UnityAgentBridge.Editor.Host
         {
             // 纯映射已下沉到 Core（BridgeResponseStatus），此处仅转发，保持单一真值来源。
             return BridgeResponseStatus.ResolveStatusCode(payload);
+        }
+
+        internal static void WriteBinary(HttpListenerResponse response, BridgeBinaryResponse frame)
+        {
+            response.StatusCode = 200;
+            response.ContentType = "application/octet-stream";
+            response.Headers["Cache-Control"] = "no-store";
+            response.Headers["X-Content-Type-Options"] = "nosniff";
+            foreach (var pair in frame.Headers)
+                response.Headers[pair.Key] = pair.Value;
+            response.ContentLength64 = frame.Bytes.Length;
+            response.OutputStream.Write(frame.Bytes, 0, frame.Bytes.Length);
         }
 
         public static void WriteJson(HttpListenerResponse response, int statusCode, object payload)
